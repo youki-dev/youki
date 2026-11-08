@@ -29,8 +29,8 @@ use crate::network::network_device::{resolve_device_name, setup_addresses_in_net
 use crate::network::wrapper::create_network_client;
 use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::{channel, memory_policy};
-use crate::rootfs::RootFS;
 use crate::rootfs::device::{open_device_fd, verify_dev_null};
+use crate::rootfs::{PendingReadonly, RootFS};
 #[cfg(feature = "libseccomp")]
 use crate::seccomp;
 use crate::syscall::{Syscall, SyscallError};
@@ -84,11 +84,12 @@ pub fn container_init_process(
         })?;
     }
 
+    let mut pending_readonly = PendingReadonly::default();
     if matches!(args.container_type, ContainerType::InitContainer) {
         let in_user_ns = utils::is_in_new_userns().map_err(InitProcessError::Io)?;
         let bind_service = ctx.ns.get(LinuxNamespaceType::User)?.is_some() || in_user_ns;
         let rootfs = RootFS::new();
-        rootfs
+        pending_readonly = rootfs
             .prepare_rootfs(
                 ctx.spec,
                 ctx.rootfs,
@@ -175,6 +176,15 @@ pub fn container_init_process(
     } else {
         None
     };
+
+    // Read-only tmpfs and /dev mounts stay writable up to here, as the console setup above
+    // still mounts /dev/console.
+    pending_readonly
+        .make_readonly(ctx.syscall.as_ref())
+        .map_err(|err| {
+            tracing::error!(?err, "failed to make mounts read-only");
+            InitProcessError::RootFS(err)
+        })?;
 
     if let Some(personality) = ctx.linux.personality() {
         if let Some(flags) = personality.flags() {
