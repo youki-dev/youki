@@ -317,7 +317,6 @@ impl TenantContainerBuilder {
                         tracing::debug!("inferred sub-cgroup path from landlord container: {s}")
                     }),
             },
-            process_label: self.process_label,
         };
 
         let (pid, foreground_pty_fd) = builder_impl.create()?;
