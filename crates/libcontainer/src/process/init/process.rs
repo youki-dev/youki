@@ -1107,6 +1107,23 @@ mod tests {
     use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
 
     #[test]
+    fn test_reopen_dev_null_keeps_stdout_writable() -> Result<()> {
+        crate::test_utils::test_in_child_process(|| {
+            let host_null = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap();
+            nix::unistd::dup2_stdout(&host_null).unwrap();
+            reopen_dev_null().unwrap();
+            nix::unistd::write(std::io::stdout(), b"x").map_err(|err| {
+                crate::test_utils::TestCallbackError::Custom(format!("write to stdout: {err}"))
+            })?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn test_readonly_path() -> Result<()> {
         let syscall = create_syscall();
         readonly_path(Path::new("/proc/sys"), syscall.as_ref())?;
