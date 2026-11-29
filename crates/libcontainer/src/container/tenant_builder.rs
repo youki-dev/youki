@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use caps::Capability;
-use libcgroups::common::{CgroupSetup, container_cgroup_segment};
+use libcgroups::common::{CgroupSetup, infer_sub_cgroup};
 use nix::fcntl::OFlag;
 use nix::unistd::{Pid, pipe2, read};
 use oci_spec::runtime::{
@@ -174,14 +174,7 @@ fn infer_sub_cgroup_from_proc_cgroups(
         // with an empty controller name.
         .find(|c| c.controllers.is_empty())?;
 
-    let expected_segment = container_cgroup_segment(cgroup_path)?;
-
-    // Locate the container's cgroup segment and return the trailing sub-cgroup path.
-    let mut init_proc_cgroup_path_parts = init_proc_cgroup.pathname.split("/");
-    init_proc_cgroup_path_parts
-        .position(|part| part == expected_segment)
-        .map(|_| init_proc_cgroup_path_parts.collect::<Vec<_>>().join("/"))
-        .filter(|s| !s.is_empty())
+    infer_sub_cgroup(cgroup_path, &init_proc_cgroup.pathname)
 }
 
 impl TenantContainerBuilder {
@@ -856,6 +849,8 @@ mod tests {
             proc_path: String,
             expected: Option<&'static str>,
         }
+
+        // Inference details are covered in libcgroups.
         let cases = [
             Case {
                 name: "default systemd path uses container id",
@@ -868,66 +863,6 @@ mod tests {
                 cgroup_path: PathBuf::from(CONTAINER_ID),
                 proc_path: format!("/{CONTAINER_ID}/init"),
                 expected: Some("init"),
-            },
-            Case {
-                name: "valid sub-cgroup for fs controller",
-                cgroup_path: PathBuf::from(format!("/docker/{CONTAINER_ID}")),
-                proc_path: format!("/docker/{CONTAINER_ID}/init"),
-                expected: Some("init"),
-            },
-            Case {
-                name: "valid sub-cgroup for domain controller",
-                cgroup_path: PathBuf::from(format!("system.slice:docker:{CONTAINER_ID}")),
-                proc_path: format!("/system.slice/docker-{CONTAINER_ID}.scope/init"),
-                expected: Some("init"),
-            },
-            Case {
-                name: "valid multi layer sub-cgroup",
-                cgroup_path: PathBuf::from(format!("system.slice:docker:{CONTAINER_ID}")),
-                proc_path: format!("/system.slice/docker-{CONTAINER_ID}.scope/subgroup/init"),
-                expected: Some("subgroup/init"),
-            },
-            Case {
-                name: "cgroup path doesn't match proc path",
-                cgroup_path: PathBuf::from(format!("/docker/{CONTAINER_ID}")),
-                proc_path: "/docker/other-container/subgroup".to_string(),
-                expected: None,
-            },
-            Case {
-                name: "substring segment must not match for fs controller",
-                cgroup_path: PathBuf::from("/test1/test"),
-                proc_path: "/test1/test-foo/subgroup".to_string(),
-                expected: None,
-            },
-            Case {
-                name: "substring scope must not match for domain controller",
-                cgroup_path: PathBuf::from(format!("system.slice:docker:{CONTAINER_ID}")),
-                proc_path: format!("/system.slice/docker-{CONTAINER_ID}-extra.scope/subgroup"),
-                expected: None,
-            },
-            Case {
-                name: "no sub-cgroup for fs controller",
-                cgroup_path: PathBuf::from(format!("/docker/{CONTAINER_ID}")),
-                proc_path: format!("/docker/{CONTAINER_ID}"),
-                expected: None,
-            },
-            Case {
-                name: "no sub-cgroup for domain controller",
-                cgroup_path: PathBuf::from(format!("system.slice:docker:{CONTAINER_ID}")),
-                proc_path: format!("/system.slice/docker-{CONTAINER_ID}.scope"),
-                expected: None,
-            },
-            Case {
-                name: "malformed cgroup path yields none",
-                cgroup_path: PathBuf::from("a:b:c:d"),
-                proc_path: "/a/b/c/d/init".to_string(),
-                expected: None,
-            },
-            Case {
-                name: "empty proc path yields none",
-                cgroup_path: PathBuf::from(format!("/docker/{CONTAINER_ID}")),
-                proc_path: String::new(),
-                expected: None,
             },
         ];
 
