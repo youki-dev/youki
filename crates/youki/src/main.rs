@@ -95,6 +95,7 @@ fn main() -> Result<()> {
         std::env::args_os()
     );
 
+    let log_to_file = opts.global.log.is_some();
     let root_path = rootpath::determine(opts.global.root, &*syscall)?;
     let systemd_cgroup = opts.global.systemd_cgroup;
 
@@ -116,7 +117,7 @@ fn main() -> Result<()> {
             CommonCmd::Exec(exec) => match commands::exec::exec(exec, root_path) {
                 Ok(exit_code) => std::process::exit(exit_code),
                 Err(e) => {
-                    tracing::error!("error in executing command: {:?}", e);
+                    report_error(&e, log_to_file);
                     std::process::exit(-1);
                 }
             },
@@ -128,7 +129,7 @@ fn main() -> Result<()> {
             CommonCmd::Run(run) => match commands::run::run(run, root_path, systemd_cgroup) {
                 Ok(exit_code) => std::process::exit(exit_code),
                 Err(e) => {
-                    tracing::error!("error in executing command: {:?}", e);
+                    report_error(&e, log_to_file);
                     std::process::exit(-1);
                 }
             },
@@ -149,4 +150,13 @@ fn main() -> Result<()> {
         tracing::error!("error in executing command: {:?}", e);
     }
     cmd_result
+}
+
+/// Logs the error, and also prints it to stderr when the log goes to a file
+/// (`--log`), as runc and crun do. Without `--log` the log is already stderr.
+fn report_error(e: &anyhow::Error, log_to_file: bool) {
+    tracing::error!("error in executing command: {:?}", e);
+    if log_to_file {
+        eprintln!("Error: {e:?}");
+    }
 }
