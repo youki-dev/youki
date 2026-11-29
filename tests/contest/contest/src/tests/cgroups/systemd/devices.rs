@@ -4,91 +4,28 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use oci_spec::runtime::{
-    LinuxBuilder, LinuxDevice, LinuxDeviceBuilder, LinuxDeviceCgroup, LinuxDeviceCgroupBuilder,
-    LinuxDeviceType, LinuxResourcesBuilder, ProcessBuilder, Spec, SpecBuilder,
-};
+use oci_spec::runtime::{LinuxDevice, LinuxDeviceCgroup, LinuxDeviceType, Spec};
 use test_framework::{ConditionalTest, TestGroup, TestResult, test_result};
 
 use super::{SCOPE_PREFIX, can_run, show_property, unit_name};
 use crate::utils::test_utils::{CreateOptions, check_container_created};
-use crate::utils::{is_runtime_runc, test_inside_container, test_outside_container_with_options};
+use crate::utils::{
+    block_node, create_spec_with_nodes, device_rule, is_runtime_runc, test_inside_container,
+    test_outside_container_with_options,
+};
+
+/// systemd cgroupsPath notation: [slice]:[scope prefix]:[name]
+fn scope_path(cgroup_name: &str) -> PathBuf {
+    PathBuf::from(format!("system.slice:{SCOPE_PREFIX}:{cgroup_name}"))
+}
 
 fn create_spec(cgroup_name: &str, devices: Vec<LinuxDeviceCgroup>) -> Result<Spec> {
     create_spec_with_nodes(
-        cgroup_name,
+        scope_path(cgroup_name),
         devices,
         vec![],
         vec!["sleep".to_string(), "30".to_string()],
     )
-}
-
-/// `nodes` are created in the container by the runtime; runtimetest opens them and checks
-/// each against the device cgroup rules in `devices`.
-fn create_spec_with_nodes(
-    cgroup_name: &str,
-    devices: Vec<LinuxDeviceCgroup>,
-    nodes: Vec<LinuxDevice>,
-    args: Vec<String>,
-) -> Result<Spec> {
-    // systemd cgroupsPath notation: [slice]:[scope prefix]:[name]
-    let cgroups_path = PathBuf::from(format!("system.slice:{SCOPE_PREFIX}:{cgroup_name}"));
-
-    SpecBuilder::default()
-        .process(
-            ProcessBuilder::default()
-                .args(args)
-                .build()
-                .context("failed to build process spec")?,
-        )
-        .linux(
-            LinuxBuilder::default()
-                .cgroups_path(cgroups_path)
-                .devices(nodes)
-                .resources(
-                    LinuxResourcesBuilder::default()
-                        .devices(devices)
-                        .build()
-                        .context("failed to build resources spec")?,
-                )
-                .build()
-                .context("failed to build linux spec")?,
-        )
-        .build()
-        .context("failed to build spec")
-}
-
-/// A block device node for the runtime to create at `/dev/test-<major>-<minor>`.
-fn block_node(major: i64, minor: i64) -> Result<LinuxDevice> {
-    LinuxDeviceBuilder::default()
-        .path(PathBuf::from(format!("/dev/test-{major}-{minor}")))
-        .typ(LinuxDeviceType::B)
-        .major(major)
-        .minor(minor)
-        .build()
-        .context("failed to build device node")
-}
-
-fn device_rule(
-    allow: bool,
-    typ: Option<LinuxDeviceType>,
-    major: Option<i64>,
-    minor: Option<i64>,
-    access: &str,
-) -> Result<LinuxDeviceCgroup> {
-    let mut builder = LinuxDeviceCgroupBuilder::default()
-        .allow(allow)
-        .access(access);
-    if let Some(typ) = typ {
-        builder = builder.typ(typ);
-    }
-    if let Some(major) = major {
-        builder = builder.major(major);
-    }
-    if let Some(minor) = minor {
-        builder = builder.minor(minor);
-    }
-    builder.build().context("failed to build device rule")
 }
 
 fn device_policy(cgroup_name: &str) -> Result<String> {
@@ -264,7 +201,7 @@ fn run_device_access_test(
     nodes: Vec<LinuxDevice>,
 ) -> TestResult {
     let spec = test_result!(create_spec_with_nodes(
-        cgroup_name,
+        scope_path(cgroup_name),
         devices,
         nodes,
         vec!["runtimetest".to_string(), "device_cgroup".to_string()],
@@ -299,7 +236,7 @@ fn test_default_deny_is_enforced() -> TestResult {
     ));
     let nodes = vec![test_result!(block_node(8, 0))];
     let spec = test_result!(create_spec_with_nodes(
-        cgroup_name,
+        scope_path(cgroup_name),
         vec![deny_all],
         nodes,
         vec!["runtimetest".to_string(), "device_cgroup".to_string()],
