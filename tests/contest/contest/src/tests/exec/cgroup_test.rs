@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::anyhow;
+use oci_spec::runtime::Spec;
 use test_framework::{TestResult, test_result};
 
 use crate::utils::test_utils::{
@@ -8,8 +9,22 @@ use crate::utils::test_utils::{
 };
 use crate::utils::{is_runtime_runc, is_runtime_youki};
 
-pub(crate) fn cgroup_test() -> TestResult {
-    let mut spec = test_result!(super::create_spec(None));
+fn writable_spec() -> anyhow::Result<Spec> {
+    let mut spec = super::create_spec(None)?;
+    if let Some(mounts) = spec.mounts_mut() {
+        for mount in mounts {
+            if mount.destination() == Path::new("/sys/fs/cgroup")
+                && let Some(options) = mount.options_mut()
+            {
+                options.retain(|opt| opt != "ro");
+            }
+        }
+    }
+    Ok(spec)
+}
+
+pub(crate) fn cgroup_flag_test() -> TestResult {
+    let spec = test_result!(super::create_spec(None));
 
     test_outside_container(&spec, &|data| {
         test_result!(check_container_created(&data));
@@ -72,17 +87,11 @@ pub(crate) fn cgroup_test() -> TestResult {
         .expect("exec failed");
 
         TestResult::Passed
-    });
+    })
+}
 
-    if let Some(mounts) = spec.mounts_mut() {
-        for mount in mounts {
-            if mount.destination() == Path::new("/sys/fs/cgroup")
-                && let Some(options) = mount.options_mut()
-            {
-                options.retain(|opt| opt != "ro");
-            }
-        }
-    }
+pub(crate) fn cgroup_nested_inference_test() -> TestResult {
+    let spec = test_result!(writable_spec());
 
     test_outside_container(&spec, &|data| {
         test_result!(check_container_created(&data));
@@ -171,9 +180,12 @@ pub(crate) fn cgroup_test() -> TestResult {
         .expect("exec failed");
 
         TestResult::Passed
-    });
+    })
+}
 
-    // Without any sub-cgroup, the exec process joins "/" without inference.
+pub(crate) fn cgroup_top_level_test() -> TestResult {
+    let spec = test_result!(writable_spec());
+
     test_outside_container(&spec, &|data| {
         test_result!(check_container_created(&data));
 
@@ -185,6 +197,7 @@ pub(crate) fn cgroup_test() -> TestResult {
             return TestResult::Failed(anyhow!("container start failed"));
         }
 
+        // Without any sub-cgroup, the exec process joins "/" without inference.
         exec_container(id, dir, &["grep", "^0::/$", "/proc/self/cgroup"], None, &[])
             .expect("exec failed");
 
