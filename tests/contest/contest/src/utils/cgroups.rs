@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use libcgroups::common::{self, CgroupSetup};
 use libcgroups::v2::controller_type::ControllerType;
+use oci_spec::runtime::{
+    LinuxBuilder, LinuxDevice, LinuxDeviceBuilder, LinuxDeviceCgroup, LinuxDeviceCgroupBuilder,
+    LinuxDeviceType, LinuxResourcesBuilder, ProcessBuilder, Spec, SpecBuilder,
+};
 use tracing::debug;
 
 use crate::utils::test_utils::CGROUP_ROOT;
@@ -105,4 +109,69 @@ pub fn block_device_numbers(count: usize) -> Result<Vec<(i64, i64)>> {
     }
 
     anyhow::bail!("needed {count} block devices with a dev file, found fewer")
+}
+
+/// A block device node for the runtime to create at `/dev/test-<major>-<minor>`.
+pub fn block_node(major: i64, minor: i64) -> Result<LinuxDevice> {
+    LinuxDeviceBuilder::default()
+        .path(PathBuf::from(format!("/dev/test-{major}-{minor}")))
+        .typ(LinuxDeviceType::B)
+        .major(major)
+        .minor(minor)
+        .build()
+        .context("failed to build device node")
+}
+
+pub fn device_rule(
+    allow: bool,
+    typ: Option<LinuxDeviceType>,
+    major: Option<i64>,
+    minor: Option<i64>,
+    access: &str,
+) -> Result<LinuxDeviceCgroup> {
+    let mut builder = LinuxDeviceCgroupBuilder::default()
+        .allow(allow)
+        .access(access);
+    if let Some(typ) = typ {
+        builder = builder.typ(typ);
+    }
+    if let Some(major) = major {
+        builder = builder.major(major);
+    }
+    if let Some(minor) = minor {
+        builder = builder.minor(minor);
+    }
+    builder.build().context("failed to build device rule")
+}
+
+/// `nodes` are created in the container by the runtime; runtimetest opens them and checks
+/// each against the device cgroup rules in `devices`.
+pub fn create_spec_with_nodes(
+    cgroups_path: PathBuf,
+    devices: Vec<LinuxDeviceCgroup>,
+    nodes: Vec<LinuxDevice>,
+    args: Vec<String>,
+) -> Result<Spec> {
+    SpecBuilder::default()
+        .process(
+            ProcessBuilder::default()
+                .args(args)
+                .build()
+                .context("failed to build process spec")?,
+        )
+        .linux(
+            LinuxBuilder::default()
+                .cgroups_path(cgroups_path)
+                .devices(nodes)
+                .resources(
+                    LinuxResourcesBuilder::default()
+                        .devices(devices)
+                        .build()
+                        .context("failed to build resources spec")?,
+                )
+                .build()
+                .context("failed to build linux spec")?,
+        )
+        .build()
+        .context("failed to build spec")
 }
