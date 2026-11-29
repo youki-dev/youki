@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use test_framework::{TestResult, test_result};
 use thiserror::Error;
 
-use super::{generate_uuid, get_runtime_path, get_runtimetest_path, prepare_bundle, set_config};
+use super::{
+    console, generate_uuid, get_runtime_path, get_runtimetest_path, prepare_bundle, set_config,
+};
 
 const SLEEP_TIME: Duration = Duration::from_millis(150);
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -593,13 +595,17 @@ pub fn handle_console_socket(stream: std::os::unix::net::UnixStream) {
 /// Runs a container in detached mode with an OCI terminal (`run -d --console-socket`).
 ///
 /// Binds a console socket next to the bundle, spawns the runtime in detached mode,
-/// accepts the console socket connection and hands it off to [`handle_console_socket`].
+/// With an output file, captures only PTY output and returns a receiver that the
+/// caller must keep alive until capture is complete, then call `finish()` on it.
+/// Without one, hands the connection off to [`handle_console_socket`].
 /// Returns an error if the runtime process exits with a non-zero status.
+/// The caller is responsible for container cleanup, including on errors.
 pub fn run_container_with_console(
     runtime_path: &Path,
     bundle_path: &Path,
     container_id: &str,
-) -> Result<()> {
+    output: Option<std::fs::File>,
+) -> Result<Option<super::console::ConsoleCapture>> {
     let console_socket = bundle_path.join("console.sock");
     if console_socket.exists() {
         std::fs::remove_file(&console_socket)
@@ -611,7 +617,7 @@ pub fn run_container_with_console(
     let mut child = Command::new(runtime_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .arg("--root")
         .arg(bundle_path.join("runtime"))
         .arg("run")
@@ -625,16 +631,28 @@ pub fn run_container_with_console(
         .spawn()
         .context("failed to spawn run -d")?;
 
-    let (stream, _) = listener
-        .accept()
-        .context("failed to accept console socket")?;
-    handle_console_socket(stream);
+    let console = if let Some(output) = output {
+        match console::ConsoleCapture::receive(listener, output) {
+            Ok(console) => Some(console),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    } else {
+        let (stream, _) = listener
+            .accept()
+            .context("failed to accept console socket")?;
+        handle_console_socket(stream);
+        None
+    };
 
     let status = child.wait().context("failed to wait for run -d")?;
     if !status.success() {
         bail!("run -d failed ({status})");
     }
-    Ok(())
+    Ok(console)
 }
 
 /// Checkpoint a running container into `image_dir`.
