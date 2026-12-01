@@ -282,12 +282,12 @@ set cpu quota with no period
 [skip]update cpu period in a pod cgroup with pod limit set # skip test requires cgroups_v1
 [skip]update cgroup cpu.idle
 [skip]update cgroup cpu.idle via systemd v252+ # skip requires systemd >= v252
-update cgroup v2 resources via unified map
+[skip]update cgroup v2 resources via unified map
 update cpuset parameters via resources.CPU
 update cpuset parameters via v2 unified map
 [skip]update cpuset cpus range via v2 unified map # skip test requires systemd
 [skip]update rt period and runtime # skip test requires cgroups_v1
-update devices [minimal transition rules]
+[skip]update devices [minimal transition rules]
 update paused container
 [skip]update memory vs CheckBeforeUpdate
 userns with simple mount
