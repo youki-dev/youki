@@ -181,7 +181,7 @@ runc run personality for x86_64
 runc run personality with exec for x86_64
 [skip]runc create [ --pidfd-socket ] 
 [skip]runc run [ --pidfd-socket ] 
-[skip]runc exec [ --pidfd-socket ] [cgroups_v1]  # skip test requires cgroups_v1
+[skip]runc exec [ --pidfd-socket ] [cgroups_v1]  # skip test requires cgroups_v1
 [skip]runc exec [ --pidfd-socket ] [cgroups_v2] 
 ps
 ps -f json
