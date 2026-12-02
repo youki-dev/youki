@@ -140,6 +140,36 @@ mod tests {
 
     #[test]
     #[serial(bpf)] // mock contexts are shared
+    fn test_apply_devices_without_memlock_bump() {
+        // arrange
+        let (tmp, _) = setup("some.value");
+        let a_type = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::A)
+            .build()
+            .unwrap();
+        let file_descriptor: RawFd = 6;
+
+        // expect: the limit cannot be raised, and the program is still loaded and attached
+        let bump_memlock_rlimit = mock_prog::bump_memlock_rlimit_context();
+        let load = mock_prog::load_context();
+        let query = mock_prog::query_context();
+        let attach = mock_prog::attach_context();
+        bump_memlock_rlimit
+            .expect()
+            .once()
+            .returning(|| Err(BpfError::FailedToIncreaseRLimit));
+        load.expect()
+            .once()
+            .returning(move |_, _| Ok(file_descriptor));
+        query.expect().once().returning(|_| Ok(vec![]));
+        attach.expect().once().returning(|_, _| Ok(()));
+
+        // act
+        Devices::apply_devices(tmp.path(), &Some(vec![a_type])).expect("Could not apply devices");
+    }
+
+    #[test]
+    #[serial(bpf)] // mock contexts are shared
     fn test_existing_programs() {
         // arrange
         let (tmp, _) = setup("some.value");
