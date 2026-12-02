@@ -32,6 +32,14 @@ cd "$RUNC_DIR"
 sudo make test-binaries
 
 readarray -t TEST_NAMES < "$PATTERN_FILE"
+
+# script(1) reacts to EOF on its stdin, which CI gives it, by writing a
+# character into the PTY. Tests that run a container with a terminal read it
+# back as "^@" in the output and fail, with runc too. Keep stdin open instead.
+exec {stdin_keeper}< <(exec sleep infinity)
+stdin_keeper_pid=$!
+trap 'kill "$stdin_keeper_pid" 2>/dev/null' EXIT
+
 failed=0
 for name in "${TEST_NAMES[@]}"; do
   if [[ $name =~ ^\[skip\] ]]; then
@@ -44,7 +52,7 @@ for name in "${TEST_NAMES[@]}"; do
   echo "$TEST_CASE"
   # Run timeout inside the PTY so it can terminate bats and its process group,
   # including helpers holding the console socket open. Escalate if TERM hangs.
-  if sudo -E PATH="$PATH" script -q -e -c "timeout --kill-after=10s $TEST_TIMEOUT bats -f \"^$TEST_CASE$\" -t tests/integration"; then
+  if sudo -E PATH="$PATH" script -q -e -c "timeout --kill-after=10s $TEST_TIMEOUT bats -f \"^$TEST_CASE$\" -t tests/integration" <&"$stdin_keeper"; then
     continue
   else
     status=$?
