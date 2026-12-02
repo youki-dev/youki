@@ -60,9 +60,16 @@ impl Devices {
 
         let prog = program::Program::from_rules(&emulator.rules, emulator.default_allow)?;
 
-        // Increase `ulimit -l` limit to avoid BPF_PROG_LOAD error (#2167).
+        // Increase `ulimit -l` limit to avoid BPF_PROG_LOAD error (#2167) on kernels
+        // before 5.11. Newer kernels charge BPF memory to the memory cgroup instead,
+        // so a process without CAP_SYS_RESOURCE can still load the program.
         // This limit is not inherited into the container.
-        bpf_prog::bump_memlock_rlimit()?;
+        if let Err(err) = bpf_prog::bump_memlock_rlimit() {
+            tracing::debug!(
+                ?err,
+                "could not raise RLIMIT_MEMLOCK, loading the program anyway"
+            );
+        }
         let prog_fd = bpf_prog::load(LICENSE, prog.bytecodes())?;
 
         // FIXME: simple way to attach BPF program
