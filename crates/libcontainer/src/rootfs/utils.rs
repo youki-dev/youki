@@ -1,12 +1,47 @@
-use std::path::PathBuf;
+use std::fs::Permissions;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use nix::mount::MsFlags;
 use nix::sys::stat::SFlag;
 use oci_spec::runtime::{LinuxDevice, LinuxDeviceBuilder, LinuxDeviceType, Mount};
+use pathrs::{InodeType, Root};
 
 use super::mount::MountError;
 use crate::syscall::linux::{self, MountOption, MountRecursive};
+
+/// Creates the directory `path` and its missing parents inside `root`, like [`Root::mkdir_all`].
+///
+/// `Root::mkdir_all` costs about 50 syscalls even when the directory exists, because it reopens
+/// and re-verifies every handle on the way. Most mount destinations and device parents either
+/// exist or lack only their last component. `Root::resolve` and `Root::create` cover these two
+/// cases in a few syscalls and keep the lookup inside `root`. Everything else, errors included,
+/// is left to `Root::mkdir_all`.
+pub(crate) fn mkdir_all(
+    root: &Root,
+    path: &Path,
+    perm: &Permissions,
+) -> Result<(), pathrs::error::Error> {
+    match root.resolve(path) {
+        Ok(existing) => {
+            let is_dir = nix::sys::stat::fstat(OwnedFd::from(existing))
+                .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR);
+            if is_dir {
+                return Ok(());
+            }
+        }
+        Err(_) => {
+            if root
+                .create(path, &InodeType::Directory(perm.clone()))
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    root.mkdir_all(path, perm).map(drop)
+}
 
 const IDMAP_FLAG: &str = "idmap";
 const RIDMAP_FLAG: &str = "ridmap";
@@ -243,6 +278,58 @@ mod tests {
 
     use super::*;
     use crate::syscall::linux::MountAttr;
+
+    #[test]
+    fn mkdir_all_creates_missing_directories() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let perm = Permissions::from_mode(0o700);
+        std::fs::create_dir(tmp.path().join("existing"))?;
+        symlink("/existing", tmp.path().join("link"))?;
+
+        let mode = |path: &str| -> Result<u32> {
+            Ok(std::fs::metadata(tmp.path().join(path))?
+                .permissions()
+                .mode()
+                & 0o7777)
+        };
+        let existing_mode = mode("existing")?;
+
+        // An existing directory is left alone, also when it is reached through a symlink.
+        mkdir_all(&root, Path::new("/existing"), &perm)?;
+        mkdir_all(&root, Path::new("/link"), &perm)?;
+        // One missing component, then several.
+        mkdir_all(&root, Path::new("/existing/leaf"), &perm)?;
+        mkdir_all(&root, Path::new("/link/a/b/c"), &perm)?;
+
+        assert_eq!(mode("existing")?, existing_mode);
+        assert_eq!(mode("existing/leaf")?, 0o700);
+        assert_eq!(mode("existing/a/b/c")?, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn mkdir_all_rejects_what_root_mkdir_all_rejects() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let perm = Permissions::from_mode(0o755);
+        std::fs::write(tmp.path().join("file"), b"")?;
+        symlink("/missing", tmp.path().join("dangling"))?;
+        symlink(outside.path(), tmp.path().join("escape"))?;
+
+        assert!(mkdir_all(&root, Path::new("/file"), &perm).is_err());
+        assert!(mkdir_all(&root, Path::new("/file/child"), &perm).is_err());
+        assert!(mkdir_all(&root, Path::new("/dangling"), &perm).is_err());
+        // A symlink that points out of the root is resolved inside it, where it dangles.
+        assert!(mkdir_all(&root, Path::new("/escape/child"), &perm).is_err());
+        assert!(!outside.path().join("child").exists());
+        Ok(())
+    }
 
     #[test]
     fn test_to_sflag() {
