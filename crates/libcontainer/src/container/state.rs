@@ -58,7 +58,10 @@ impl ContainerStatus {
     }
 
     pub fn can_update(&self) -> bool {
-        matches!(self, ContainerStatus::Running | ContainerStatus::Paused)
+        matches!(
+            self,
+            ContainerStatus::Created | ContainerStatus::Running | ContainerStatus::Paused
+        )
     }
 }
 

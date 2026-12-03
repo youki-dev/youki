@@ -5,7 +5,7 @@ use super::Container;
 use crate::error::LibcontainerError;
 
 impl Container {
-    /// Updates the cgroup resources of a running or paused container.
+    /// Updates the cgroup resources of a created, running, or paused container.
     pub fn update(&mut self, resources: &LinuxResources) -> Result<(), LibcontainerError> {
         self.refresh_status()?;
 
@@ -50,14 +50,14 @@ mod tests {
 
     #[test]
     fn update_statuses() {
-        for status in [ContainerStatus::Running, ContainerStatus::Paused] {
+        for status in [
+            ContainerStatus::Created,
+            ContainerStatus::Running,
+            ContainerStatus::Paused,
+        ] {
             assert!(status.can_update(), "{status:?} should allow updates");
         }
-        for status in [
-            ContainerStatus::Creating,
-            ContainerStatus::Created,
-            ContainerStatus::Stopped,
-        ] {
+        for status in [ContainerStatus::Creating, ContainerStatus::Stopped] {
             assert!(!status.can_update(), "{status:?} should reject updates");
         }
     }
