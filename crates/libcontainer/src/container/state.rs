@@ -56,6 +56,10 @@ impl ContainerStatus {
     pub fn can_resume(&self) -> bool {
         matches!(self, ContainerStatus::Paused)
     }
+
+    pub fn can_update(&self) -> bool {
+        matches!(self, ContainerStatus::Running | ContainerStatus::Paused)
+    }
 }
 
 impl Display for ContainerStatus {
