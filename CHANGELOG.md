@@ -1,5 +1,33 @@
 # Changelog
 
+## [v0.8.1](https://github.com/youki-dev/youki/compare/v0.8.0...v0.8.1) - 2026-12-04
+
+### 🐛 Bug Fixes
+- fix(libcontainer): reject seccomp errnoRet for actions without an errno by @mateuscmtropical in https://github.com/youki-dev/youki/pull/3922
+- feat(youki): support --cpuset-cpus and --cpuset-mems in youki update by @ARMeeru in https://github.com/youki-dev/youki/pull/3921
+- fix(libcontainer): open /dev/null read-write in reopen_dev_null by @utam0k in https://github.com/youki-dev/youki/pull/3947
+- make the benchmark workflow build the PR and run again by @utam0k in https://github.com/youki-dev/youki/pull/3948
+- fix(libcontainer): check proc-safety on the resolved mountpoint by @saku3 in https://github.com/youki-dev/youki/pull/3846
+- fix(youki): print the error of a failed exec or run to stderr with --log by @saku3 in https://github.com/youki-dev/youki/pull/3949
+- keep stdin open for script in the runc integration test by @utam0k in https://github.com/youki-dev/youki/pull/3955
+- fix(libcgroups): load the device program when RLIMIT_MEMLOCK cannot be raised by @utam0k in https://github.com/youki-dev/youki/pull/3956
+### 📖 Documentation improvements
+- update the README demo and show how to use libcontainer by @utam0k in https://github.com/youki-dev/youki/pull/3937
+- add THREAT_MODEL.md by @utam0k in https://github.com/youki-dev/youki/pull/3903
+### 🧪 Test improvements and Misc Fixes
+- test(contest):register test groups with inventory instead of listing by @saku3 in https://github.com/youki-dev/youki/pull/3918
+- refactor(libcgroups): Extract systemd CgroupsPath into its own module by @logica0419 in https://github.com/youki-dev/youki/pull/3935
+- ask a release captain four weeks after each release by @utam0k in https://github.com/youki-dev/youki/pull/3936
+- refactor(libcgroups): build the device Emulator in one place by @MannXo in https://github.com/youki-dev/youki/pull/3914
+- test: Re-enable 13 passing runc compatibility tests by @samarthsarda9 in https://github.com/youki-dev/youki/pull/3953
+- fix(contest): tolerate repeated carriage returns in saw_line by @ARMeeru in https://github.com/youki-dev/youki/pull/3954
+- perf(libcontainer): call Root::mkdir_all only when a parent directory is missing by @utam0k in https://github.com/youki-dev/youki/pull/3957
+### Other Changes
+- (auto merged) chore(deps): bump the patch group with 2 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3932
+- chore(deps): bump the wasmtime group with 2 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3931
+- (auto merged) chore(deps): bump anyhow from 1.0.104 to 1.0.105 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3944
+- (auto merged) chore(deps): bump pathrs from 0.2.6 to 0.2.7 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3959
+
 ## [v0.8.0](https://github.com/youki-dev/youki/compare/v0.7.0...v0.8.0) - 2026-11-23
 
 ### 💥 Breaking Changes
