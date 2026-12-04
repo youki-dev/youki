@@ -75,10 +75,10 @@ runc run [device cgroup allow rm block device]
 non-empty HOME env is used
 empty HOME env var is overridden
 empty HOME env var is overridden with multiple overrides
-[skip]env var HOME is set only once # This test hangs when running with Youki
+env var HOME is set only once
 env var override is set only once
 env var override
-[skip]env var with new-line is honored
+env var with new-line is honored
 [skip]events --stats
 [skip]events --stats with psi data # This test hangs when running with Youki
 [skip]events --interval default # This test hangs when running with Youki
@@ -147,7 +147,7 @@ mask paths [directory]
 [skip]mask paths [prohibit symlink /proc]
 [skip]mask paths [prohibit symlink /sys]
 runc run [tmpcopyup]
-[skip]runc run [bind mount] # This test hangs when running with Youki
+runc run [bind mount]
 runc run [ro tmpfs mount]
 [skip]runc run [ro /dev mount]
 runc run [tmpfs mount with absolute symlink]
@@ -175,7 +175,7 @@ runc run [mount(8)-like behaviour: --bind with no options]
 runc run --no-pivot must not expose bare /proc
 runc pause and resume
 runc pause and resume with nonexist container
-[skip]runc run personality for i686
+runc run personality for i686
 runc run personality with exec for i686
 runc run personality for x86_64
 runc run personality with exec for x86_64
@@ -198,8 +198,8 @@ runc run
 runc run --keep
 runc run --keep (check cgroup exists)
 runc run [hostname domainname]
-[skip]runc run with tmpfs
-[skip]runc run with tmpfs perms
+runc run with tmpfs
+runc run with tmpfs perms
 [skip]runc run [/proc/self/exe clone]
 [skip]runc run [joining existing container namespaces]
 [skip]runc run [execve error]
@@ -207,26 +207,26 @@ runc run check default home
 [skip]scheduler is applied
 [skip]scheduler vs cpus
 [skip]runc run [seccomp] (SCMP_ACT_NOTIFY old kernel) # skip requires kernel < 5.6
-[skip]runc run [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges false)
+runc run [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges false)
 runc run [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges true)
 [skip]runc exec [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges false)
 [skip]runc exec [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges true)
-[skip]runc run [seccomp] (SCMP_ACT_NOTIFY important syscalls noNewPrivileges false)
+runc run [seccomp] (SCMP_ACT_NOTIFY important syscalls noNewPrivileges false)
 runc run [seccomp] (SCMP_ACT_NOTIFY important syscalls noNewPrivileges true)
 runc run [seccomp] (ignore listener path if no notify act)
 runc run [seccomp] (SCMP_ACT_NOTIFY empty listener path and notify act)
 runc run [seccomp] (SCMP_ACT_NOTIFY wrong listener path)
 runc run [seccomp] (SCMP_ACT_NOTIFY wrong abstract listener path)
-[skip]runc run [seccomp] (SCMP_ACT_NOTIFY kill seccompagent)
+runc run [seccomp] (SCMP_ACT_NOTIFY kill seccompagent)
 [skip]runc run [seccomp] (SCMP_ACT_NOTIFY no seccompagent)
-[skip]runc run [seccomp] (SCMP_ACT_NOTIFY error chmod)
+runc run [seccomp] (SCMP_ACT_NOTIFY error chmod)
 runc run [seccomp] (SCMP_ACT_NOTIFY write)
 runc run [seccomp] (SCMP_ACT_NOTIFY startContainer hook)
 runc run [seccomp] (SCMP_ACT_NOTIFY example config)
 [skip]runc run [seccomp -ENOSYS handling]
 runc run [seccomp defaultErrnoRet=ENXIO]
-[skip]runc run [seccomp] (SCMP_ACT_ERRNO default)
-[skip]runc run [seccomp] (SCMP_ACT_ERRNO explicit errno)
+runc run [seccomp] (SCMP_ACT_ERRNO default)
+runc run [seccomp] (SCMP_ACT_ERRNO explicit errno)
 [skip]runc run [seccomp] (SECCOMP_FILTER_FLAG_*)
 runc run [seccomp] (SCMP_ACT_KILL)
 [skip]runc run [seccomp] (startContainer hook)
