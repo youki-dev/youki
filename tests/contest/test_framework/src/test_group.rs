@@ -11,6 +11,8 @@ pub struct TestGroup {
     /// can the test group be executed in parallel (both the tests
     /// within it, and alongside other test groups)
     parallel: bool,
+    /// can the test group run when contest runs as a non-root user
+    rootless: bool,
     /// tests belonging to this group
     tests: BTreeMap<&'static str, Box<dyn Testable + Sync + Send>>,
 }
@@ -21,6 +23,7 @@ impl TestGroup {
         TestGroup {
             name,
             parallel: true,
+            rootless: false,
             tests: BTreeMap::new(),
         }
     }
@@ -28,6 +31,11 @@ impl TestGroup {
     /// mark the test group as unsuitable for parallel execution
     pub fn set_nonparallel(&mut self) {
         self.parallel = false
+    }
+
+    /// mark the test group as able to run when contest runs as a non-root user
+    pub fn set_rootless(&mut self) {
+        self.rootless = true
     }
 
     /// add a test to the group
@@ -47,6 +55,11 @@ impl TestableGroup for TestGroup {
     /// can this test group be executed (within itself, and alongside other groups)
     fn parallel(&self) -> bool {
         self.parallel
+    }
+
+    /// can this test group run when contest runs as a non-root user
+    fn rootless(&self) -> bool {
+        self.rootless
     }
 
     /// run all the test from the test group

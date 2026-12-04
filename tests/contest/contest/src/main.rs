@@ -39,6 +39,10 @@ struct Run {
     /// -t group1::test1,test3 group2 group3::test5
     #[arg(short, long, num_args(1..), value_delimiter = ' ')]
     tests: Option<Vec<String>>,
+    /// Run as a non-root user: only test groups that support rootless mode run,
+    /// the others are reported as skipped
+    #[arg(long)]
+    rootless: bool,
 }
 
 // parse test string given in commandline option as pair of testgroup name and tests belonging to that
@@ -71,7 +75,12 @@ fn main() -> Result<()> {
     tm.add_cleanup(Box::new(cgroups::cleanup_v2));
 
     match opts.command {
-        SubCommand::Run(args) => run(args, &tm).context("run tests")?,
+        SubCommand::Run(args) => {
+            if args.rootless {
+                tm.set_rootless();
+            }
+            run(args, &tm).context("run tests")?;
+        }
         SubCommand::List => list(&tm).context("list tests")?,
     }
 
@@ -94,6 +103,10 @@ fn get_abs_path(rel_path: &Path) -> PathBuf {
 }
 
 fn run(opts: Run, test_manager: &TestManager) -> Result<()> {
+    if opts.rootless && nix::unistd::geteuid().is_root() {
+        anyhow::bail!("--rootless must be run as a non-root user");
+    }
+
     let runtime_path = get_abs_path(&opts.runtime);
     set_runtime_path(&runtime_path);
 
