@@ -29,6 +29,11 @@ impl Container {
     /// ```
     pub fn kill<S: Into<Signal>>(&mut self, signal: S, all: bool) -> Result<(), LibcontainerError> {
         self.refresh_status()?;
+        let signal = signal.into().into_raw();
+        // Without a PID namespace of its own, killing the init process does
+        // not take the other processes of the container with it, so SIGKILL
+        // goes to every process in the cgroup, as runc does.
+        let all = all || (signal == signal::Signal::SIGKILL && self.spec()?.shared_pid_ns);
         match self.can_kill() {
             true => {
                 self.do_kill(signal, all)?;
