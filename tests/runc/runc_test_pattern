@@ -138,8 +138,8 @@ runc run [host mount ns + hooks]
 [skip]idmap mount (idmap flag, implied mapping, userns join) [userns]
 [skip]ioprio_set is applied to process group
 [skip]kill detached busybox
-[skip]kill KILL [host pidns]
-[skip]kill KILL [host pidns + init gone]
+kill KILL [host pidns]
+kill KILL [host pidns + init gone]
 kill KILL [shared pidns]
 list
 mask paths [file]
