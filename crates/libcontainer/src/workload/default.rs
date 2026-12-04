@@ -1,7 +1,10 @@
 use std::ffi::CString;
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use nix::unistd;
+use caps::{CapSet, Capability};
+use nix::unistd::{self, Gid};
 use oci_spec::runtime::Spec;
 
 use super::{Executor, ExecutorError, ExecutorValidationError};
@@ -127,13 +130,36 @@ fn get_executable_path(name: &str, path_var: &str) -> Option<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> std::result::Result<bool, std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
     let metadata = path.metadata()?;
-    let permissions = metadata.permissions();
-    // we have to check if the path is file and the execute bit
-    // is set. In case of directories, the execute bit is also set,
-    // so have to check if this is a file or not
-    Ok(metadata.is_file() && permissions.mode() & 0o001 != 0)
+    // Directories have the execute bit too, so only regular files count.
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    Ok(is_executable_by_mode(&metadata))
+}
+
+// Same check as Go's Faccessat fallback, which runc uses.
+// https://github.com/golang/go/blob/go1.26.10/src/syscall/syscall_linux.go#L192-L240
+fn is_executable_by_mode(metadata: &Metadata) -> bool {
+    let mode = metadata.mode();
+    let euid = unistd::geteuid();
+    // Go treats a failed capget or getgroups as false, so do the same.
+    let dac_override =
+        caps::has_cap(None, CapSet::Effective, Capability::CAP_DAC_OVERRIDE).unwrap_or(false);
+    if euid.is_root() || dac_override {
+        return mode & 0o111 != 0;
+    }
+    let file_gid = Gid::from_raw(metadata.gid());
+    let bit = if metadata.uid() == euid.as_raw() {
+        0o100
+    } else if file_gid == unistd::getegid()
+        || unistd::getgroups().is_ok_and(|groups| groups.contains(&file_gid))
+    {
+        0o010
+    } else {
+        0o001
+    };
+    mode & bit != 0
 }
 
 #[cfg(test)]
@@ -181,6 +207,29 @@ mod tests {
         assert!(is_executable(&executable_path).unwrap());
         assert!(!is_executable(&non_executable_path).unwrap());
         assert!(!is_executable(directory_path).unwrap());
+    }
+
+    #[test]
+    fn test_is_executable_mode_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        let path = tmp.path().join("file");
+        std::fs::File::create(&path).unwrap();
+        // The test owns the file. Root runs any file with an execute bit,
+        // while a non-root owner needs the owner bit.
+        let root = unistd::geteuid().is_root();
+        for (mode, want) in [
+            (0o700, true),
+            (0o750, true),
+            (0o754, true),
+            (0o644, false),
+            (0o070, root),
+            (0o007, root),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(is_executable(&path).unwrap(), want, "mode {mode:o}");
+        }
     }
 
     #[test]
