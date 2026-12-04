@@ -190,9 +190,9 @@ ps after the container stopped
 runc run with RLIMIT_NOFILE(The same as system's hard value)
 runc run with RLIMIT_NOFILE(Bigger than system's hard value)
 runc run with RLIMIT_NOFILE(Smaller than system's hard value)
-[skip]runc exec with RLIMIT_NOFILE(The same as system's hard value)
-[skip]runc exec with RLIMIT_NOFILE(Bigger than system's hard value)
-[skip]runc exec with RLIMIT_NOFILE(Smaller than system's hard value)
+runc exec with RLIMIT_NOFILE(The same as system's hard value)
+runc exec with RLIMIT_NOFILE(Bigger than system's hard value)
+runc exec with RLIMIT_NOFILE(Smaller than system's hard value)
 global --root
 runc run
 runc run --keep
@@ -270,7 +270,7 @@ runc exec [tty owner]
 runc create [terminal=false]
 runc run [terminal=false]
 runc run -d [terminal=false]
-[skip]umask
+umask
 [skip]update cgroup v1/v2 common limits
 [skip]update cgroup cpu limits
 [skip]cpu burst
