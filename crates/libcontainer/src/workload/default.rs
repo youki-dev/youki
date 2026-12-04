@@ -4,7 +4,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use caps::{CapSet, Capability};
-use nix::unistd::{self, Gid};
+use nix::errno::Errno;
+use nix::fcntl::{AT_FDCWD, AtFlags};
+use nix::unistd::{self, AccessFlags, Gid};
 use oci_spec::runtime::Spec;
 
 use super::{Executor, ExecutorError, ExecutorValidationError};
@@ -135,7 +137,15 @@ fn is_executable(path: &Path) -> std::result::Result<bool, std::io::Error> {
     if !metadata.is_file() {
         return Ok(false);
     }
-    Ok(is_executable_by_mode(&metadata))
+    // Ask the kernel like runc's exec.LookPath does, so that noexec mounts and
+    // other checks that the mode bits cannot show also count.
+    match unistd::faccessat(AT_FDCWD, path, AccessFlags::X_OK, AtFlags::AT_EACCESS) {
+        Ok(()) => Ok(true),
+        Err(Errno::EACCES) => Ok(false),
+        // faccessat2 is missing, or blocked by an old seccomp profile.
+        Err(Errno::ENOSYS | Errno::EPERM) => Ok(is_executable_by_mode(&metadata)),
+        Err(err) => Err(err.into()),
+    }
 }
 
 // Same check as Go's Faccessat fallback, which runc uses.
@@ -229,6 +239,13 @@ mod tests {
         ] {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(is_executable(&path).unwrap(), want, "mode {mode:o}");
+            // The fallback runs only when faccessat2 is blocked, so call it directly.
+            let metadata = path.metadata().unwrap();
+            assert_eq!(
+                is_executable_by_mode(&metadata),
+                want,
+                "fallback, mode {mode:o}"
+            );
         }
     }
 
