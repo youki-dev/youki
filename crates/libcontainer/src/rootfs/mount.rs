@@ -31,7 +31,7 @@ use procfs::{FromRead, ProcessCGroups};
 #[cfg(feature = "v1")]
 use super::symlink::Symlink;
 use super::symlink::SymlinkError;
-use super::utils::{MountOptionConfig, parse_mount};
+use super::utils::{MountOptionConfig, mkdir_all, parse_mount};
 use crate::rootfs::utils::is_bind;
 use crate::syscall::syscall::create_syscall;
 use crate::syscall::{Syscall, SyscallError, linux};
@@ -619,12 +619,12 @@ impl Mount {
 
             let src_is_dir = fstat(&src_fd)?.st_mode & libc::S_IFMT == libc::S_IFDIR;
             if src_is_dir {
-                root.mkdir_all(container_dest, &dir_perm)?;
+                mkdir_all(&root, container_dest, &dir_perm)?;
             } else {
                 let parent = container_dest
                     .parent()
                     .ok_or(MountError::Custom("destination has no parent".to_string()))?;
-                root.mkdir_all(parent, &dir_perm)?;
+                mkdir_all(&root, parent, &dir_perm)?;
 
                 match root.create_file(
                     container_dest,
@@ -645,7 +645,7 @@ impl Mount {
 
             Some(src_fd)
         } else {
-            root.mkdir_all(container_dest, &dir_perm)?;
+            mkdir_all(&root, container_dest, &dir_perm)?;
             None
         };
 
