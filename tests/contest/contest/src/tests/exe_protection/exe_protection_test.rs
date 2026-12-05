@@ -1,9 +1,12 @@
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use nix::errno::Errno;
+use nix::unistd::{AccessFlags, access};
 use oci_spec::runtime::{ProcessBuilder, Spec, SpecBuilder};
 use test_framework::{Test, TestGroup, TestResult};
 
@@ -36,23 +39,31 @@ fn check_runtime_binary_not_writable(container: &ContainerLifecycle) -> Result<(
         return Err(err);
     }
 
-    // Reopening the handle for writing must fail, or writing must fail.
-    let Ok(writable) = OpenOptions::new()
-        .write(true)
-        .open(format!("/proc/self/fd/{}", exe.as_raw_fd()))
-    else {
+    // While any process executes the binary, opening it for writing fails
+    // with ETXTBSY, protected or not, and other tests can leave such processes
+    // behind. access(2) skips that check, so a read-only mount still gives
+    // EROFS here.
+    let path = format!("/proc/self/fd/{}", exe.as_raw_fd());
+    if access(path.as_str(), AccessFlags::W_OK) == Err(Errno::EROFS) {
         return Ok(());
-    };
+    }
+    // Otherwise the binary must be a sealed memfd, which opens for writing but
+    // refuses the write with EPERM.
+    let writable = OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|err| anyhow!("failed to reopen the init's exe for writing: {err}"))?;
     let mut first = [0u8; 1];
     exe.read_exact_at(&mut first, 0)?;
     // Write back the byte that is already there, so a failed check does not
     // corrupt the binary.
-    if writable.write_at(&first, 0).is_ok() {
-        return Err(anyhow!(
+    match writable.write_at(&first, 0) {
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => Ok(()),
+        Err(err) => Err(anyhow!("failed to write to the init's exe: {err}")),
+        Ok(_) => Err(anyhow!(
             "the runtime binary is writable through /proc/<pid>/exe of the container init"
-        ));
+        )),
     }
-    Ok(())
 }
 
 fn exe_protection_test() -> TestResult {
