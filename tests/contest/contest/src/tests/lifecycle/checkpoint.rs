@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -880,8 +881,7 @@ impl LazyPagesCheckpoint {
 impl Drop for LazyPagesCheckpoint {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
-            // Killing only the runtime would leave CRIU blocked in accept(), so
-            // unblock CRIU first and let the checkpoint end by itself.
+            // Unblock CRIU from accept() first so that the checkpoint can end by itself.
             let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
             if wait_child_exit(
                 &mut self.child,
@@ -890,7 +890,12 @@ impl Drop for LazyPagesCheckpoint {
             )
             .is_err()
             {
-                let _ = self.child.kill();
+                // CRIU runs as a plain child of the runtime and outlives it when only
+                // the runtime is killed, so kill the whole process group instead.
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.child.id() as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
                 let _ = self.child.wait();
             }
         }
@@ -916,6 +921,7 @@ pub fn checkpoint_lazy_pages(project_path: &Path, id: &str) -> TestResult {
     let page_server_addr = format!("127.0.0.1:{port}");
     let runtime_path = get_runtime_path();
     let child = match Command::new(runtime_path)
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .arg("--root")
