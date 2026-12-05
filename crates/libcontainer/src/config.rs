@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use oci_spec::runtime::{Hooks, Spec};
+use oci_spec::runtime::{Hooks, LinuxNamespaceType, Spec};
 use serde::{Deserialize, Serialize};
 
 use crate::utils;
@@ -54,6 +54,11 @@ pub struct YoukiConfig {
     /// Creation-time rootfs path, absent in configurations written by older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<PathBuf>,
+    /// Whether the container has no PID namespace of its own, either because
+    /// the spec omits it or joins an existing one by path. False in
+    /// configurations written by older versions.
+    #[serde(default)]
+    pub shared_pid_ns: bool,
 }
 
 impl YoukiConfig {
@@ -71,17 +76,21 @@ impl YoukiConfig {
         container_id: &str,
         systemd_cgroup: bool,
     ) -> Result<Self> {
+        let linux = spec.linux().as_ref().ok_or(ConfigError::MissingLinux)?;
+        let private_pid_ns = linux.namespaces().as_ref().is_some_and(|namespaces| {
+            namespaces
+                .iter()
+                .any(|ns| ns.typ() == LinuxNamespaceType::Pid && ns.path().is_none())
+        });
         Ok(YoukiConfig {
             hooks: spec.hooks().clone(),
             rootfs: spec.root().as_ref().map(|root| root.path().to_owned()),
             cgroup_path: utils::get_cgroup_path_for_manager(
-                spec.linux()
-                    .as_ref()
-                    .ok_or(ConfigError::MissingLinux)?
-                    .cgroups_path(),
+                linux.cgroups_path(),
                 container_id,
                 systemd_cgroup,
             )?,
+            shared_pid_ns: !private_pid_ns,
         })
     }
 
@@ -124,6 +133,7 @@ impl YoukiConfig {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
+    use oci_spec::runtime::{LinuxNamespace, LinuxNamespaceBuilder};
 
     use super::*;
 
@@ -185,6 +195,41 @@ mod tests {
         let config = YoukiConfig::load(tmp.path())?;
         assert_eq!(config.cgroup_path, PathBuf::from("/legacy"));
         assert!(config.rootfs.is_none());
+        assert!(!config.shared_pid_ns);
+        Ok(())
+    }
+
+    fn spec_with_pid_ns(pid_ns: Option<LinuxNamespace>) -> Spec {
+        let mut spec = Spec::default();
+        let mut linux = spec.linux().clone().unwrap();
+        let mut namespaces: Vec<LinuxNamespace> = linux
+            .namespaces()
+            .clone()
+            .unwrap()
+            .into_iter()
+            .filter(|ns| ns.typ() != LinuxNamespaceType::Pid)
+            .collect();
+        namespaces.extend(pid_ns);
+        linux.set_namespaces(Some(namespaces));
+        spec.set_linux(Some(linux));
+        spec
+    }
+
+    #[test]
+    fn test_config_shared_pid_ns() -> Result<()> {
+        let private = LinuxNamespaceBuilder::default()
+            .typ(LinuxNamespaceType::Pid)
+            .build()?;
+        let joined = LinuxNamespaceBuilder::default()
+            .typ(LinuxNamespaceType::Pid)
+            .path("/proc/1/ns/pid")
+            .build()?;
+
+        for (pid_ns, shared) in [(Some(private), false), (Some(joined), true), (None, true)] {
+            let spec = spec_with_pid_ns(pid_ns);
+            let config = YoukiConfig::from_spec(&spec, "sample")?;
+            assert_eq!(config.shared_pid_ns, shared);
+        }
         Ok(())
     }
 }
