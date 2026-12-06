@@ -1,12 +1,13 @@
 //! # Youki
 //! Container Runtime written in Rust, inspired by [railcar](https://github.com/oracle/railcar)
 //! This crate provides a container runtime which can be used by a high-level container runtime to run containers.
+mod cloned_binary;
 mod commands;
 mod observability;
 mod rootpath;
 mod workload;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use libcontainer::syscall::syscall::create_syscall;
 use liboci_cli::{CommonCmd, GlobalOpts, StandardCmd};
@@ -63,22 +64,17 @@ enum YoukiSubCommand {
 /// This is the entry point in the container runtime. The binary is run by a high-level container runtime,
 /// with various flags passed. This parses the flags, creates and manages appropriate resources.
 fn main() -> Result<()> {
-    // A malicious container can gain access to the host machine by modifying youki's host
-    // binary and infect it with malicious code. This vulnerability was first discovered
-    // in runc and was assigned as CVE-2019-5736, but it also affects youki.
-    //
-    // The fix is to copy /proc/self/exe in an anonymous file descriptor (created via memfd_create),
-    // seal it and re-execute it. Because the final step is re-execution, this needs to be done at
-    // the beginning of this process.
-    //
-    // Ref: https://github.com/opencontainers/runc/commit/0a8e4117e7f715d5fbeef398405813ce8e88558b
-    // Ref: https://github.com/lxc/lxc/commit/6400238d08cdf1ca20d49bafb85f4e224348bf9d
-    pentacle::ensure_sealed().context("failed to seal /proc/self/exe")?;
-
     let opts = Opts::parse();
     if opts.version {
         info::print_youki();
         return Ok(());
+    }
+
+    // A malicious container can gain access to the host machine by modifying youki's host
+    // binary and infect it with malicious code (CVE-2019-5736). The fix re-executes youki, so
+    // this needs to be done before anything else.
+    if cloned_binary::is_needed(opts.subcmd.as_ref()) {
+        cloned_binary::ensure()?;
     }
 
     let mut app = Opts::command();
