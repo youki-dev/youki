@@ -136,6 +136,8 @@ pub enum ErrInvalidSpec {
     SysctlNotAllowedInHostUser(String),
     #[error("sysctl {0} is not in a separate kernel namespace")]
     SysctlNotInSeparateNamespace(String),
+    #[error("sysctl {0} does not name a file below /proc/sys")]
+    SysctlInvalidName(String),
     #[error("invalid intelRdt.closID (must not contain '.', '..', or '/')")]
     InvalidIntelRdtClosId,
     #[error("time namespace offsets specified, but time namespace isn't enabled in the config")]

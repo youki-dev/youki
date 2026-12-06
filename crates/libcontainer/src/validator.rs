@@ -7,7 +7,7 @@ use oci_spec::runtime::{LinuxNamespaceType, LinuxSchedulerPolicy, LinuxSeccompAc
 
 use crate::container::mount_validation::validate_idmapped_mounts;
 use crate::error::ErrInvalidSpec;
-use crate::utils::is_in_new_userns;
+use crate::utils::{is_in_new_userns, normalize_sysctl_name};
 
 pub struct Validator;
 
@@ -261,7 +261,15 @@ impl Validator {
                 let namespaces = linux.namespaces().as_ref();
 
                 for key in sysctls.keys() {
-                    let s = key.replace('/', ".");
+                    // Otherwise a name such as net/../kernel/sysrq passes the
+                    // net. check below but writes a sysctl outside the netns.
+                    if normalize_sysctl_name(key, '/')
+                        .split('/')
+                        .any(|c| c.is_empty() || c == "." || c == "..")
+                    {
+                        return Err(ErrInvalidSpec::SysctlInvalidName(key.clone()));
+                    }
+                    let s = normalize_sysctl_name(key, '.');
                     if valid_ipc_sysctls.contains(&s.as_str()) || s.starts_with("fs.mqueue.") {
                         if !has_ipc {
                             return Err(ErrInvalidSpec::SysctlNotAllowedInHostIpc(s));
@@ -796,6 +804,48 @@ mod tests {
             Validator::validate_spec_for_sysctl(&spec_uts_conflict).unwrap_err(),
             ErrInvalidSpec::SysctlConflictsWithOci(_, _)
         ));
+
+        let spec_with_net_sysctl = |name: &str| {
+            SpecBuilder::default()
+                .linux(
+                    LinuxBuilder::default()
+                        .namespaces(vec![
+                            LinuxNamespaceBuilder::default()
+                                .typ(LinuxNamespaceType::Network)
+                                .build()
+                                .unwrap(),
+                        ])
+                        .sysctl(HashMap::from([(name.to_string(), "1".to_string())]))
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+                .unwrap()
+        };
+        for name in [
+            "net.ipv4.conf.eth0/100.rp_filter",
+            "net/ipv4/conf/eth0.100/rp_filter",
+        ] {
+            assert!(
+                Validator::validate_spec_for_sysctl(&spec_with_net_sysctl(name)).is_ok(),
+                "{name}"
+            );
+        }
+        for name in [
+            "net/../kernel/sysrq",
+            "net...kernel.sysrq",
+            "net.ipv4..ip_forward",
+            "/net/ipv4/ip_forward",
+            "net/ipv4/ip_forward/",
+        ] {
+            assert!(
+                matches!(
+                    Validator::validate_spec_for_sysctl(&spec_with_net_sysctl(name)).unwrap_err(),
+                    ErrInvalidSpec::SysctlInvalidName(_)
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[test]
