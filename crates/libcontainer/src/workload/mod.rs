@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io;
 
 use oci_spec::runtime::Spec;
 
@@ -82,59 +81,51 @@ pub trait Executor: CloneBoxExecutor {
     fn setup_envs(&self, envs: HashMap<String, String>) -> Result<(), ExecutorSetEnvsError> {
         // The default implementation resets the process env based on the OCI spec.
         //
-        // This runs in the container init process, which is forked from a
+        // This runs in the container init process, which is cloned from a
         // process that may have other threads (e.g. a tokio runtime embedding
-        // libcontainer). The fork only keeps the calling thread, so if one of
-        // the other threads was inside `std::env::vars()` at that moment, the
-        // lock that `std::env` takes would never be released in the child, and
-        // `std::env::{remove_var, set_var}` would block forever. Go through
-        // libc directly to avoid that lock.
+        // libcontainer). Only the calling thread survives the clone, so a lock
+        // that one of the other threads held at that moment is never released
+        // in the child. Both `std::env` and the libc functions that modify the
+        // environment (`setenv`, `clearenv`, ... on glibc) take such a lock.
+        // Build the new environment here and point `environ` to it instead,
+        // which doesn't need any lock.
 
-        // Validate the spec's envs up front so that an invalid entry does not
-        // leave the process with a half reset environment.
-        let envs = envs
+        // The libc crate only declares `environ` for glibc.
+        unsafe extern "C" {
+            static mut environ: *mut *mut libc::c_char;
+        }
+
+        // Validate the spec's envs before touching the environment, so that an
+        // invalid entry leaves it unchanged.
+        let entries = envs
             .into_iter()
             .map(|(key, value)| {
-                if key.is_empty() || key.contains('=') {
+                if key.is_empty() || key.contains(['=', '\0']) {
                     return Err(ExecutorSetEnvsError::Other(format!(
                         "invalid environment variable name {key:?}"
                     )));
                 }
-                let c_key = CString::new(key.as_str()).map_err(|err| {
+                CString::new(format!("{key}={value}")).map_err(|_| {
                     ExecutorSetEnvsError::Other(format!(
-                        "invalid environment variable name {key:?}: {err}"
+                        "value of environment variable {key:?} contains a nul byte"
                     ))
-                })?;
-                let c_value = CString::new(value).map_err(|err| {
-                    ExecutorSetEnvsError::Other(format!(
-                        "invalid value for environment variable {key:?}: {err}"
-                    ))
-                })?;
-                Ok((c_key, c_value))
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // First, clear all host's envs.
-        // SAFETY: the init process is single threaded, so nothing else can
-        // access the environment concurrently.
-        if unsafe { libc::clearenv() } != 0 {
-            return Err(ExecutorSetEnvsError::Other(format!(
-                "failed to clear the environment: {}",
-                io::Error::last_os_error()
-            )));
-        }
+        // `environ` has to stay valid for the rest of the process's life, so
+        // the entries and the array are leaked on purpose.
+        let new_environ: Vec<*mut libc::c_char> = entries
+            .into_iter()
+            .map(CString::into_raw)
+            .chain(std::iter::once(std::ptr::null_mut()))
+            .collect();
 
-        // Next, set envs based on the spec
-        for (key, value) in &envs {
-            // SAFETY: both pointers are valid NUL terminated strings, and
-            // setenv copies them.
-            if unsafe { libc::setenv(key.as_ptr(), value.as_ptr(), 1) } != 0 {
-                return Err(ExecutorSetEnvsError::Other(format!(
-                    "failed to set environment variable {key:?}: {}",
-                    io::Error::last_os_error()
-                )));
-            }
-        }
+        // SAFETY: `new_environ` is a NULL terminated array of NUL terminated
+        // "key=value" strings, and none of them is ever freed. The init
+        // process is single threaded, so nothing else accesses `environ`
+        // concurrently.
+        unsafe { environ = new_environ.leak().as_mut_ptr() };
 
         Ok(())
     }

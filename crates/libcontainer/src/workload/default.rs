@@ -139,11 +139,10 @@ fn is_executable(path: &Path) -> std::result::Result<bool, std::io::Error> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::env;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
     use std::time::{Duration, Instant};
+    use std::{env, thread};
 
     use serial_test::serial;
 
@@ -189,6 +188,7 @@ mod tests {
 
     #[test]
     #[serial]
+    #[allow(clippy::disallowed_methods)]
     fn test_executor_set_envs() {
         // Store original environment variables to restore later
         let original_envs: HashMap<String, String> = env::vars().collect();
@@ -220,21 +220,32 @@ mod tests {
 
     // `setup_envs` runs in a forked child, where only the forking thread
     // survives. It must not wait on a lock that another thread of the parent
-    // process held when the fork happened, such as the one `std::env` takes
-    // while reading the environment.
+    // process held when the fork happened, such as the ones `std::env` and
+    // libc take while reading or modifying the environment.
     #[test]
     #[serial]
+    #[allow(clippy::disallowed_methods)]
     fn test_executor_set_envs_does_not_deadlock_after_fork() {
         const HOST_ENV: &str = "YOUKI_TEST_HOST_ENV";
         unsafe { env::set_var(HOST_ENV, "host") };
 
+        // Half of the threads keep reading the environment, the other half
+        // keep overwriting a variable. The value is long so that glibc spends
+        // most of `setenv` holding its own lock.
         let stop = Arc::new(AtomicBool::new(false));
-        let readers: Vec<_> = (0..8)
-            .map(|_| {
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
                 let stop = stop.clone();
                 thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        std::hint::black_box(env::vars().count());
+                    if i % 2 == 0 {
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::black_box(env::vars().count());
+                        }
+                    } else {
+                        let value = "x".repeat(1 << 16);
+                        while !stop.load(Ordering::Relaxed) {
+                            unsafe { env::set_var(HOST_ENV, &value) };
+                        }
                     }
                 })
             })
@@ -276,8 +287,8 @@ mod tests {
         }
 
         stop.store(true, Ordering::Relaxed);
-        for reader in readers {
-            reader.join().unwrap();
+        for handle in threads {
+            handle.join().unwrap();
         }
         unsafe { env::remove_var(HOST_ENV) };
 
