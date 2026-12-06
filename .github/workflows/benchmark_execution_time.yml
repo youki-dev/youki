@@ -74,6 +74,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      # The benchmark script comes from the default branch, not from the PR.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: youki-*
@@ -81,31 +85,11 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: hyperfine@2.0.0
-      - name: Prepare bundle
-        run: |
-          chmod +x youki-base/youki youki-pr/youki
-          mkdir -p bundle/rootfs
-          docker export "$(docker create busybox:1.37)" | sudo tar -C bundle/rootfs -xf -
-          cd bundle
-          ../youki-base/youki spec
-          jq '.process.terminal = false | .process.args = ["sh", "-c", "echo Hi, my PID is $$; echo Bye Bye"]' config.json > config.json.new
-          mv config.json.new config.json
-      - name: Smoke test
-        run: |
-          for side in base pr; do
-            sudo "./youki-$side/youki" run -b bundle "smoke-$side"
-            sudo "./youki-$side/youki" delete -f "smoke-$side"
-          done
       - name: Run benchmark
         run: |
-          sudo "$(command -v hyperfine)" \
-            --shell=default \
-            --output=pipe \
-            --warmup 10 \
-            --min-runs 100 \
-            --export-markdown result.md \
-            --command-name base './youki-base/youki run -b bundle base && ./youki-base/youki delete -f base' \
-            --command-name pr './youki-pr/youki run -b bundle pr && ./youki-pr/youki delete -f pr'
+          chmod +x youki-base/youki youki-pr/youki
+          sudo env PATH="$PATH" ./scripts/benchmark_exec.sh bench \
+            base=youki-base/youki pr=youki-pr/youki
       - name: Write report
         env:
           BASE_SHA: ${{ needs.resolve.outputs.base-sha }}
@@ -117,8 +101,7 @@ jobs:
             echo "- base: \`$BASE_SHA\` (merge base)"
             echo "- pr: \`$PR_SHA\`"
             echo
-            cat result.md
-            echo
+            cat bench/report.md
             echo "Two builds of the same code differ by up to 3% here, so treat a smaller change as noise."
             echo
             echo "[Workflow run]($RUN_URL)"
