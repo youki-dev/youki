@@ -124,7 +124,8 @@ fn get_executable_path(name: &str, path_var: &str) -> Option<PathBuf> {
     }
     for path in path_var.split(':') {
         let potential_path = PathBuf::from(path).join(name);
-        if potential_path.exists() {
+        // Skip candidates we cannot run, as execvp and runc's exec.LookPath do.
+        if is_executable(&potential_path).unwrap_or(false) {
             return Some(potential_path);
         }
     }
@@ -201,6 +202,28 @@ mod tests {
         );
 
         assert_eq!(get_executable_path(non_existing_binary, path_value), None);
+    }
+
+    #[test]
+    fn test_get_executable_path_skips_non_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        for (dir, mode) in [("a", 0o644), ("b", 0o755)] {
+            let path = tmp.path().join(dir).join("cmd");
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path_var = format!(
+            "{}:{}",
+            tmp.path().join("a").display(),
+            tmp.path().join("b").display()
+        );
+        assert_eq!(
+            get_executable_path("cmd", &path_var),
+            Some(tmp.path().join("b").join("cmd"))
+        );
     }
 
     #[test]
