@@ -5,16 +5,41 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use nix::unistd::{getegid, geteuid};
+use nix::libc;
+use nix::sched::{CloneFlags, unshare};
+use nix::sys::wait::{WaitStatus, waitpid};
+use nix::unistd::{ForkResult, fork, getegid, geteuid};
 use oci_spec::runtime::{ProcessBuilder, Spec};
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
 use crate::utils::test_utils::CreateOptions;
 use crate::utils::{is_runtime_runc, test_inside_container};
 
+// Asks the kernel instead of reading sysctls. The limit can come from
+// kernel.unprivileged_userns_clone, from user.max_user_namespaces of this or any ancestor
+// namespace, or from seccomp or an LSM that denies the unshare. Ubuntu's AppArmor
+// restriction lets the unshare succeed, so it is not caught here.
+fn can_create_user_namespace() -> bool {
+    // SAFETY: the child makes only async-signal-safe calls before it exits
+    match unsafe { fork() } {
+        Ok(ForkResult::Child) => {
+            let code = unshare(CloneFlags::CLONE_NEWUSER).is_err() as i32;
+            unsafe { libc::_exit(code) }
+        }
+        // anything but a clear "no" from the child lets the test decide
+        Ok(ForkResult::Parent { child }) => {
+            !matches!(waitpid(child, None), Ok(WaitStatus::Exited(_, 1)))
+        }
+        Err(_) => true,
+    }
+}
+
 fn missing_prerequisite() -> Option<&'static str> {
     if geteuid().is_root() {
         return Some("needs a non-root user");
+    }
+    if !can_create_user_namespace() {
+        return Some("cannot create a user namespace");
     }
     // runc uses cgroupfs here; youki uses the systemd cgroup manager for a container
     // with its own user namespace, through the user session bus
