@@ -12,3 +12,4 @@
 | Lindroos Hsu    | Reviewer  | [@tommady](https://github.com/tommady)             | Independent        |
 | Yuta Nagai      | Committer | [@nayuta723](https://github.com/nayuta723)         | CyberAgent         |
 | Asifur Rahaman  | Reviewer  | [@ARMeeru](https://github.com/ARMeeru)             | Digitizing Inc     |
+| Kazuki Obata    | Reviewer  | [@donkomura](https://github.com/donkomura)         | Wantedly, Inc.     |
