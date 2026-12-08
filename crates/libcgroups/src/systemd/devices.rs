@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
-use oci_spec::runtime::LinuxDeviceType;
+use oci_spec::runtime::{LinuxDeviceCgroup, LinuxDeviceCgroupBuilder, LinuxDeviceType};
 
 use crate::common::ControllerOpt;
 use crate::systemd::controller::Controller;
@@ -47,7 +47,29 @@ impl Access {
             }
         }
     }
+
+    fn intersects(&self, other: &Self) -> bool {
+        (self.read && other.read) || (self.write && other.write) || (self.mknod && other.mknod)
+    }
+
+    fn subtract(&mut self, other: &Self) {
+        self.read &= !other.read;
+        self.write &= !other.write;
+        self.mknod &= !other.mknod;
+    }
 }
+
+/// A rule's device identity. A negative major or minor is the spec's wildcard, so it is
+/// stored as [`WILDCARD`] and compared as one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RuleKey {
+    major: i64,
+    minor: i64,
+    /// `'c'` or `'b'`; systemd keeps char and block devices in separate lists.
+    typ: char,
+}
+
+const WILDCARD: i64 = -1;
 
 impl std::fmt::Display for Access {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -94,10 +116,6 @@ impl Devices {
 
         let emulator = Emulator::from_spec(devices);
 
-        // Leave rules containing a deny to the existing eBPF emulator. Even a redundant
-        // deny falls back to an empty DeviceAllow list, so the properties can differ from
-        // runc for deny-all + allow X + deny Y. Aligning rule folding with runc belongs to
-        // the FIXME in v2::devices::emulator and is outside this controller's scope.
         let has_deny_rule = emulator.rules.iter().any(|rule| !rule.allow());
 
         if emulator.default_allow && !has_deny_rule {
@@ -106,26 +124,41 @@ impl Devices {
             return Ok(());
         }
 
-        // Whatever goes in the list has to be wrong for these rules, so it is made wrong in
-        // the direction that cannot hand out access the spec refuses. What the container
-        // really gets is the eBPF filter the manager attaches right afterwards, which
-        // detaches the program systemd derives from this list; the list is what remains if
-        // that attach never happens.
-        if has_deny_rule {
-            tracing::warn!(
-                "systemd DeviceAllow cannot express deny rules; sending a deny-all list and \
-                 leaving the rules to the eBPF device filter"
-            );
-            properties.insert("DevicePolicy", Variant::String("strict".to_string()));
-            properties.insert("DeviceAllow", Variant::ArrayStructSS(vec![]));
-            return Ok(());
-        }
+        // A deny rule that only takes access away from something explicitly allowed is
+        // still describable as an allow list, which is what runc sends. Only a deny that
+        // would punch a hole in a wildcard allow has no allow-list form, and only that one
+        // has to fall back.
+        let rules = if has_deny_rule {
+            // A whitelist cannot describe "everything except some devices" within an
+            // allow-list, because every entry that would carry the exception also grants
+            // the device it is meant to deny.
+            let folded = (!emulator.default_allow)
+                .then(|| fold_rules(&emulator.rules))
+                .flatten();
+            let Some(folded) = folded else {
+                // Whatever goes in this list has to be wrong for these rules, so it is made
+                // wrong in the direction that cannot hand out access the spec refuses. What
+                // the container really gets is the eBPF filter the manager attaches right
+                // afterwards, which detaches the program systemd derives from this list;
+                // the list is what remains if that attach never happens.
+                tracing::warn!(
+                    "systemd DeviceAllow cannot express these deny rules; sending a deny-all \
+                     list and leaving the rules to the eBPF device filter"
+                );
+                properties.insert("DevicePolicy", Variant::String("strict".to_string()));
+                properties.insert("DeviceAllow", Variant::ArrayStructSS(vec![]));
+                return Ok(());
+            };
+            folded
+        } else {
+            emulator.rules.clone()
+        };
 
         // Keyed by path so rules for one device arrive as a single entry, and ordered so the
         // properties come out the same every time.
         let mut allowed: BTreeMap<String, Access> = BTreeMap::new();
 
-        for rule in &emulator.rules {
+        for rule in &rules {
             let typ = rule.typ().unwrap_or_default();
             let type_prefix = match typ {
                 LinuxDeviceType::C => "char",
@@ -224,6 +257,107 @@ fn find_device_group(
         err,
     })?;
     Ok(find_device_group_in(&content, typ, major))
+}
+
+/// Folds a rule list down to the allow rules systemd can express, or `None` when a deny
+/// cannot be applied without removing access from a wildcard allow.
+///
+/// This follows runc's emulator: an allow adds its access to the device it names, and a
+/// deny subtracts it. A deny only fails when it overlaps access granted by a wildcard rule
+/// that also covers it, because removing one device's access from a wildcard would either
+/// have to split the wildcard or take access away from devices it was meant to leave alone.
+fn fold_rules(rules: &[LinuxDeviceCgroup]) -> Option<Vec<LinuxDeviceCgroup>> {
+    // BTreeMap so the folded list comes out in a stable order.
+    let mut allowed: BTreeMap<RuleKey, Access> = BTreeMap::new();
+
+    for rule in rules {
+        let typ = rule.typ().unwrap_or_default();
+        let typ = match typ {
+            LinuxDeviceType::C => 'c',
+            LinuxDeviceType::B => 'b',
+            // Folded rules are only ever read back as allow entries, and the caller rejects
+            // these types before reaching them.
+            _ => return None,
+        };
+        let Some(access) = rule.access().as_deref() else {
+            continue;
+        };
+        // A negative number is the spec's wildcard, read the same way by the eBPF path.
+        let key = RuleKey {
+            major: rule.major().filter(|major| *major >= 0).unwrap_or(WILDCARD),
+            minor: rule.minor().filter(|minor| *minor >= 0).unwrap_or(WILDCARD),
+            typ,
+        };
+
+        if rule.allow() {
+            allowed.entry(key).or_default().add(access);
+            continue;
+        }
+
+        // A deny that names a wildcard cannot be folded: an allow list has no way to say
+        // "these devices except the ones this wildcard covers". Staying conservative here
+        // also keeps every device the wildcard would have removed denied.
+        if key.major == WILDCARD || key.minor == WILDCARD {
+            return None;
+        }
+
+        // A deny has to be expressible by taking access away from an allow that already
+        // covers the device. Anything a wildcard also covers would need a hole punched in
+        // it, which systemd cannot describe.
+        let mut denied = Access::default();
+        denied.add(access);
+        for wildcard in [
+            RuleKey {
+                major: WILDCARD,
+                minor: key.minor,
+                typ,
+            },
+            RuleKey {
+                major: key.major,
+                minor: WILDCARD,
+                typ,
+            },
+            RuleKey {
+                major: WILDCARD,
+                minor: WILDCARD,
+                typ,
+            },
+        ] {
+            if allowed
+                .get(&wildcard)
+                .is_some_and(|access| access.intersects(&denied))
+            {
+                return None;
+            }
+        }
+
+        if let Some(access) = allowed.get_mut(&key) {
+            access.subtract(&denied);
+            if access.is_empty() {
+                allowed.remove(&key);
+            }
+        }
+    }
+
+    Some(
+        allowed
+            .into_iter()
+            .map(|(key, access)| {
+                LinuxDeviceCgroupBuilder::default()
+                    .allow(true)
+                    .typ(if key.typ == 'c' {
+                        LinuxDeviceType::C
+                    } else {
+                        LinuxDeviceType::B
+                    })
+                    .major(key.major)
+                    .minor(key.minor)
+                    .access(access.to_string())
+                    .build()
+                    .expect("a folded rule is built from an existing rule's fields")
+            })
+            .collect(),
+    )
 }
 
 /// Find the device-group name for `(type, major)` in the contents of `/proc/devices`, as
@@ -661,13 +795,99 @@ Block devices:
     }
 
     #[test]
-    fn test_deny_rule_falls_back_to_deny_all() {
-        // Skipping the deny rule would grant the write the spec takes away again, because
-        // the default rules allow /dev/null.
-        let allow_null = LinuxDeviceCgroupBuilder::default()
+    fn test_deny_matching_an_allowed_device_narrows_it() {
+        // The deny names a device an allow names and nothing else, so the allow list can
+        // carry it: 10:229 rwm minus w is rm. This is the case runc and youki disagreed on.
+        let allow = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_write = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(false)
+            .access("w")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![allow, deny_write]), 245);
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        let allow_list = get_allow(&props);
+        assert!(
+            allow_list.contains(&entry("/dev/char/10:229", "rm")),
+            "expected the deny to narrow /dev/char/10:229 to rm, got {allow_list:?}"
+        );
+    }
+
+    #[test]
+    fn test_deny_on_a_default_device_cannot_narrow_it() {
+        // The default rules are appended after the spec's, and the eBPF program reads them
+        // first, so a deny on /dev/null is overridden by the default allow either way. The
+        // list has to say the same thing the filter does rather than promise otherwise.
+        let deny_write = LinuxDeviceCgroupBuilder::default()
             .typ(LinuxDeviceType::C)
             .major(1_i64)
             .minor(3_i64)
+            .allow(false)
+            .access("w")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![deny_write]), 245);
+        let without_the_rule = apply(&resources(vec![]), 245);
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert_eq!(
+            get_allow(&props),
+            get_allow(&without_the_rule),
+            "the deny cannot survive the default allow for /dev/null"
+        );
+    }
+
+    #[test]
+    fn test_redundant_deny_keeps_the_full_allow_list() {
+        // Denying a device that no allow names changes nothing, so the deny does not have
+        // to cost the allow list. This is the case runc and youki disagreed on most.
+        let allow_char = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_other_char = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(232)
+            .allow(false)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![allow_char, deny_other_char]), 245);
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        let allow = get_allow(&props);
+        assert!(
+            allow.contains(&entry("/dev/char/10:229", "rwm")),
+            "expected the unrelated allow to survive the redundant deny, got {allow:?}"
+        );
+        assert!(
+            !allow.contains(&entry("/dev/char/10:232", "rwm")),
+            "a denied device must not be in the allow list, got {allow:?}"
+        );
+    }
+
+    #[test]
+    fn test_deny_over_a_wildcard_allow_still_falls_back() {
+        // Removing one device's write from "allow every char device" cannot be written as
+        // an allow list, because every entry that names the device also grants it.
+        let allow_all_char = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
             .allow(true)
             .access("rwm")
             .build()
@@ -680,12 +900,97 @@ Block devices:
             .access("w")
             .build()
             .unwrap();
-        let props = apply(&resources(vec![allow_null, deny_write]), 245);
+        let props = apply(&resources(vec![allow_all_char, deny_write]), 245);
 
         assert_eq!(get_policy(&props).as_deref(), Some("strict"));
         assert!(
             get_allow(&props).is_empty(),
-            "expected an empty allow list, got {:?}",
+            "expected the wildcard deny to fall back to a deny-all list, got {:?}",
+            get_allow(&props)
+        );
+    }
+
+    #[test]
+    fn test_blacklist_mode_never_folds() {
+        // In blacklist mode the rules that are not named stay allowed, which an allow list
+        // cannot express at all, so even a deny of a device the defaults name must fall
+        // back rather than be dropped.
+        let allow_all = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::A)
+            .allow(true)
+            .build()
+            .unwrap();
+        let deny_null_write = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(1_i64)
+            .minor(3_i64)
+            .allow(false)
+            .access("w")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![allow_all, deny_null_write]), 245);
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert!(
+            get_allow(&props).is_empty(),
+            "expected a blacklist to stay on the deny-all fallback, got {:?}",
+            get_allow(&props)
+        );
+    }
+
+    #[test]
+    fn test_deny_narrows_a_device_only_partially() {
+        // Losing only the write leaves the read and mknod the allow still grants.
+        let allow = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_write = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(false)
+            .access("w")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![allow, deny_write]), 245);
+
+        let allow_list = get_allow(&props);
+        assert!(
+            allow_list.contains(&entry("/dev/char/10:229", "rm")),
+            "expected /dev/char/10:229 rm, got {allow_list:?}"
+        );
+    }
+
+    #[test]
+    fn test_wildcard_minor_deny_still_falls_back() {
+        // "deny char 10:*" has to take access away from every device of major 10, including
+        // the ones the defaults allow, which an allow list cannot express.
+        let allow_ten = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_major_ten = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .allow(false)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![allow_ten, deny_major_ten]), 245);
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert!(
+            get_allow(&props).is_empty(),
+            "a wildcard-minor deny has no allow-list form, got {:?}",
             get_allow(&props)
         );
     }
