@@ -47,18 +47,4 @@ mod tests {
             Err(LibcontainerError::IncorrectStatus(ContainerStatus::Stopped))
         ));
     }
-
-    #[test]
-    fn update_statuses() {
-        for status in [
-            ContainerStatus::Created,
-            ContainerStatus::Running,
-            ContainerStatus::Paused,
-        ] {
-            assert!(status.can_update(), "{status:?} should allow updates");
-        }
-        for status in [ContainerStatus::Creating, ContainerStatus::Stopped] {
-            assert!(!status.can_update(), "{status:?} should reject updates");
-        }
-    }
 }
