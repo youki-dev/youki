@@ -20,7 +20,12 @@ jobs:
         id: filter
         with:
           filters: |
-            docs: docs/**
+            docs:
+              - 'docs/**'
+              - 'tests/contest/contest/src/main.rs'
+              - 'tests/contest/contest/src/tests/example/hello_world.rs'
+              - 'tests/contest/runtimetest/src/main.rs'
+              - 'tests/contest/runtimetest/src/tests.rs'
   deploy:
     needs: [changes]
     if: ${{ !contains(needs.changes.outputs.dirs, '[]') }}
