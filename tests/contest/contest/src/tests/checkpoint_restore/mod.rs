@@ -78,7 +78,7 @@ impl CrTestContext {
 
     fn start(&self) -> Result<(), TestResult> {
         let run_result = (|| -> Result<()> {
-            run_container_with_console(get_runtime_path(), self.bundle.path(), &self.id)?;
+            run_container_with_console(get_runtime_path(), self.bundle.path(), &self.id, None)?;
 
             wait_container_running(&self.id, &self.bundle)?;
             ping_container(self.bundle.path())
