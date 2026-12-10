@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -5,9 +6,10 @@ use oci_spec::runtime::{
     LinuxBuilder, LinuxIdMappingBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, ProcessBuilder,
     Spec, SpecBuilder, get_default_namespaces,
 };
-use test_framework::{Test, TestGroup, TestResult};
+use test_framework::{ConditionalTest, Test, TestGroup, TestResult};
 
 use crate::tests::lifecycle::ContainerLifecycle;
+use crate::utils::is_cgroup_v2;
 
 // Default timeout for state transitions
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(75);
@@ -272,8 +274,15 @@ pub fn get_delete_test() -> TestGroup {
         "delete_stopped_container_test",
         Box::new(delete_stopped_container_test),
     );
-    let delete_force_running_userns_container_test = Test::new(
+    // The user namespace makes the runtime pick the systemd cgroup manager, so the test
+    // needs what that manager needs (same gate as the cgroups systemd group).
+    let delete_force_running_userns_container_test = ConditionalTest::new(
         "delete_force_running_userns_container_test",
+        Box::new(|| {
+            nix::unistd::geteuid().is_root()
+                && is_cgroup_v2()
+                && Path::new("/run/systemd/system").is_dir()
+        }),
         Box::new(delete_force_running_userns_container_test),
     );
 
@@ -282,8 +291,8 @@ pub fn get_delete_test() -> TestGroup {
         Box::new(delete_created_container_test),
         Box::new(delete_running_container_test),
         Box::new(delete_stopped_container_test),
-        Box::new(delete_force_running_userns_container_test),
     ]);
+    test_group.add(vec![Box::new(delete_force_running_userns_container_test)]);
 
     test_group
 }

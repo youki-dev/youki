@@ -246,9 +246,11 @@ impl InitContainerBuilder {
         Ok(())
     }
 
-    /// A new user namespace forces the systemd cgroup manager (see `ContainerBuilderImpl`).
-    /// The state must record the manager actually used, because kill, delete, ps and
-    /// the other commands rebuild it from `Container::systemd()`.
+    /// A new user namespace currently enables systemd cgroup management.
+    /// Persist this choice so later commands can reconstruct the cgroup manager.
+    ///
+    /// TODO(#3144): Revisit the implicit systemd selection for rootless
+    /// containers on hosts where systemd is unavailable.
     fn cgroup_uses_systemd(&self, user_ns_config: Option<&UserNamespaceConfig>) -> bool {
         self.use_systemd || user_ns_config.is_some()
     }
