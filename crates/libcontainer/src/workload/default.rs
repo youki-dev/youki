@@ -139,7 +139,10 @@ fn is_executable(path: &Path) -> std::result::Result<bool, std::io::Error> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::env;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use std::{env, thread};
 
     use serial_test::serial;
 
@@ -185,6 +188,7 @@ mod tests {
 
     #[test]
     #[serial]
+    #[allow(clippy::disallowed_methods)]
     fn test_executor_set_envs() {
         // Store original environment variables to restore later
         let original_envs: HashMap<String, String> = env::vars().collect();
@@ -212,5 +216,105 @@ mod tests {
         original_envs.iter().for_each(|(key, value)| {
             unsafe { env::set_var(key, value) };
         });
+    }
+
+    // `setup_envs` runs in a forked child, where only the forking thread
+    // survives. It must not wait on a lock that another thread of the parent
+    // process held when the fork happened, such as the ones `std::env` and
+    // libc take while reading or modifying the environment.
+    #[test]
+    #[serial]
+    #[allow(clippy::disallowed_methods)]
+    fn test_executor_set_envs_does_not_deadlock_after_fork() {
+        const HOST_ENV: &str = "YOUKI_TEST_HOST_ENV";
+        unsafe { env::set_var(HOST_ENV, "host") };
+
+        // Half of the threads keep reading the environment, the other half
+        // keep overwriting a variable. The value is long so that glibc spends
+        // most of `setenv` holding its own lock.
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    if i % 2 == 0 {
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::black_box(env::vars().count());
+                        }
+                    } else {
+                        let value = "x".repeat(1 << 16);
+                        while !stop.load(Ordering::Relaxed) {
+                            unsafe { env::set_var(HOST_ENV, &value) };
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let executor = get_executor();
+        let mut hung = 0;
+        let mut failed = 0;
+        for _ in 0..20 {
+            let envs = HashMap::from([("FOO".to_owned(), "bar".to_owned())]);
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let ok = executor.setup_envs(envs).is_ok()
+                    && unsafe { !libc::getenv(c"FOO".as_ptr()).is_null() }
+                    && unsafe { libc::getenv(c"YOUKI_TEST_HOST_ENV".as_ptr()).is_null() };
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+            }
+            assert!(pid > 0, "fork failed");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut status = 0;
+            loop {
+                if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+                    if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
+                        failed += 1;
+                    }
+                    break;
+                }
+                if Instant::now() > deadline {
+                    hung += 1;
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                        libc::waitpid(pid, &mut status, 0);
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in threads {
+            handle.join().unwrap();
+        }
+        unsafe { env::remove_var(HOST_ENV) };
+
+        assert_eq!(hung, 0, "setup_envs blocked in the forked child");
+        assert_eq!(failed, 0, "setup_envs did not reset the environment");
+    }
+
+    #[test]
+    #[serial]
+    fn test_executor_set_envs_rejects_invalid_envs() {
+        let executor = get_executor();
+        let original_envs: HashMap<String, String> = env::vars().collect();
+
+        // Invalid entries are rejected before the environment is touched.
+        for (key, value) in [
+            ("KEY\0NAME", "bar"),
+            ("KEY", "va\0lue"),
+            ("", "bar"),
+            ("KEY=NAME", "bar"),
+        ] {
+            let envs = HashMap::from([
+                ("VALID".to_owned(), "yes".to_owned()),
+                (key.to_owned(), value.to_owned()),
+            ]);
+            assert!(executor.setup_envs(envs).is_err(), "{key:?}={value:?}");
+            assert_eq!(env::vars().collect::<HashMap<_, _>>(), original_envs);
+        }
     }
 }

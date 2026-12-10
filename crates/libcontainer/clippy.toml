@@ -1,0 +1,7 @@
+# libcontainer runs code in processes cloned from a parent that may have other
+# threads. A lock held by one of those threads at that moment, such as the one
+# `std::env` takes, is never released in the child.
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "takes the lock of std::env, which a cloned child process may never be able to acquire" },
+    { path = "std::env::remove_var", reason = "takes the lock of std::env, which a cloned child process may never be able to acquire" },
+]

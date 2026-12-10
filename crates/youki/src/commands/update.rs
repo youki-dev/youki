@@ -8,6 +8,7 @@ use libcontainer::oci_spec::runtime::{
     LinuxBlockIoBuilder, LinuxCpu, LinuxCpuBuilder, LinuxPidsBuilder, LinuxResources,
     LinuxResourcesBuilder,
 };
+use libcontainer::validator::Validator;
 use liboci_cli::Update;
 
 use crate::commands::create_cgroup_manager;
@@ -42,6 +43,8 @@ pub fn update(args: Update, root_path: PathBuf) -> Result<()> {
         }
         linux_res = builder.build()?;
     }
+
+    Validator::validate_resources(&linux_res)?;
 
     // runc skips the device rules on update (SkipDevices): an update must not replace
     // them, since something else may have added rules after the container started,
