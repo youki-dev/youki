@@ -108,53 +108,6 @@ impl Devices {
 
         Ok(())
     }
-
-    /// Ids of the programs attached directly to `cgroup_root`.
-    pub fn attached_program_ids(cgroup_root: &Path) -> Result<Vec<u32>, DevicesControllerError> {
-        let fd = nix::dir::Dir::open(
-            cgroup_root.as_os_str(),
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY,
-            Mode::from_bits(0o600).unwrap(),
-        )?;
-
-        // Only the ids: a program that cannot be opened must still count as attached
-        // before the update, or the detach below would treat it as new.
-        Ok(bpf_prog::query_ids(fd.as_raw_fd())?)
-    }
-
-    /// Detaches the programs attached directly to `cgroup_root` whose ids are not in
-    /// `before`, and returns the ids detached. The systemd manager calls this right
-    /// after set_unit_properties on a skipped update: systemd attaches its own device
-    /// filter there. Anything else attached between the two queries is detached too.
-    pub fn detach_programs_added(
-        cgroup_root: &Path,
-        before: &[u32],
-    ) -> Result<Vec<u32>, DevicesControllerError> {
-        let fd = nix::dir::Dir::open(
-            cgroup_root.as_os_str(),
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY,
-            Mode::from_bits(0o600).unwrap(),
-        )?;
-
-        let mut detached = Vec::new();
-        for id in bpf_prog::query_ids(fd.as_raw_fd())? {
-            if before.contains(&id) {
-                continue;
-            }
-            // A new program that cannot be opened cannot be detached, so this is an
-            // error rather than a silent success. ENOENT means it is already gone.
-            // Like apply_devices, the fd is left to the process exit.
-            let prog_fd = match bpf_prog::get_fd_by_id(id) {
-                Ok(prog_fd) => prog_fd,
-                Err(BpfError::Errno(errno)) if errno.0 == libc::ENOENT => continue,
-                Err(err) => return Err(err.into()),
-            };
-            bpf_prog::detach2(prog_fd, fd.as_raw_fd())?;
-            detached.push(id);
-        }
-
-        Ok(detached)
-    }
 }
 
 #[cfg(test)]
@@ -314,62 +267,5 @@ mod tests {
 
         // act
         Devices::apply(&controller_opt, tmp.path()).expect("Could not apply devices");
-    }
-
-    #[test]
-    #[serial(bpf)] // mock contexts are shared
-    fn test_detach_programs_added_detaches_only_new_programs() {
-        let (tmp, _) = setup("some.value");
-
-        let query_ids = mock_prog::query_ids_context();
-        let get_fd_by_id = mock_prog::get_fd_by_id_context();
-        let detach2 = mock_prog::detach2_context();
-        query_ids.expect().once().returning(|_| Ok(vec![1, 2]));
-        get_fd_by_id
-            .expect()
-            .once()
-            .with(mockall::predicate::eq(2))
-            .returning(|_| Ok(11));
-        detach2
-            .expect()
-            .once()
-            .with(mockall::predicate::eq(11), mockall::predicate::always())
-            .returning(|_, _| Ok(()));
-
-        let detached =
-            Devices::detach_programs_added(tmp.path(), &[1]).expect("detach added programs");
-        assert_eq!(detached, vec![2]);
-    }
-
-    #[test]
-    #[serial(bpf)] // mock contexts are shared
-    fn test_detach_programs_added_fails_when_a_new_program_cannot_be_opened() {
-        let (tmp, _) = setup("some.value");
-
-        let query_ids = mock_prog::query_ids_context();
-        let get_fd_by_id = mock_prog::get_fd_by_id_context();
-        let detach2 = mock_prog::detach2_context();
-        query_ids.expect().once().returning(|_| Ok(vec![1, 2]));
-        get_fd_by_id
-            .expect()
-            .once()
-            .returning(|_| Err(BpfError::Errno(errno::Errno(libc::EMFILE))));
-        detach2.expect().never();
-
-        assert!(Devices::detach_programs_added(tmp.path(), &[1]).is_err());
-    }
-
-    #[test]
-    #[serial(bpf)] // mock contexts are shared
-    fn test_attached_program_ids_counts_programs_without_opening_them() {
-        let (tmp, _) = setup("some.value");
-
-        let query_ids = mock_prog::query_ids_context();
-        let get_fd_by_id = mock_prog::get_fd_by_id_context();
-        query_ids.expect().once().returning(|_| Ok(vec![1, 2]));
-        get_fd_by_id.expect().never();
-
-        let ids = Devices::attached_program_ids(tmp.path()).expect("list programs");
-        assert_eq!(ids, vec![1, 2]);
     }
 }
