@@ -518,7 +518,7 @@ fn sysctl(kernel_params: &HashMap<String, String>) -> Result<()> {
             kernel_param
         );
 
-        let subpath = sys.join(kernel_param.replace('.', "/"));
+        let subpath = sys.join(utils::normalize_sysctl_name(kernel_param, '/'));
         let mut f = procfs.open(
             ProcfsBase::ProcRoot,
             subpath,
