@@ -36,7 +36,8 @@ fn create_userns_spec() -> Result<Spec> {
     let spec = SpecBuilder::default()
         .process(
             ProcessBuilder::default()
-                .args(vec!["sleep".to_string(), "10".to_string()])
+                // long enough to still be running at `delete --force`, so the kill-all path runs
+                .args(vec!["sleep".to_string(), "1000".to_string()])
                 .build()?,
         )
         .linux(
