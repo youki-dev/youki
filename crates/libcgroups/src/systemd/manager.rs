@@ -511,8 +511,14 @@ impl CgroupManager for Manager {
         tracing::debug!("applying properties {:?}", properties);
         Unified::apply(controller_opt, systemd_version, &mut properties)?;
 
+        // Enable the controllers systemd does not enable itself (hugetlb, misc,
+        // rdma) down to the unit, as every apply did before the skip existed: an
+        // update that sends no unit property but writes unified keys still needs
+        // the files. Before the skip, the device properties kept this list
+        // non-empty, so this ran for every apply.
+        self.ensure_controllers_attached()?;
+
         if !properties.is_empty() {
-            self.ensure_controllers_attached()?;
             self.client
                 .set_unit_properties(&self.unit_name, &properties)?;
         }
@@ -526,26 +532,26 @@ impl CgroupManager for Manager {
                 .map_err(V2ManagerError::from)?,
         )?;
 
-        // systemd derives a device filter from DeviceAllow and attaches it every time
-        // unit properties are set, so this has to run afterwards to replace it. A rule
-        // DeviceAllow cannot express, a deny rule above all, is only honoured by the
-        // program built here.
+        // A rule DeviceAllow cannot express, a deny rule above all, is only honoured by
+        // the program built here. A skipped update built no program, so it attaches none.
         #[cfg(feature = "cgroupsv2_devices")]
-        match crate::v2::devices::Devices::apply_devices(
-            &self.full_path,
-            controller_opt.resources.devices(),
-        ) {
-            Ok(()) => {}
-            // Like runc, treat device rules as best effort in rootless mode instead of
-            // failing the container.
-            Err(err) if self.rootless => {
-                tracing::warn!(
-                    "rootless cgroup: cannot apply device rules to {:?}: {err}; \
-                     skipping device cgroup",
-                    self.full_path
-                );
+        if !controller_opt.skip_devices {
+            match crate::v2::devices::Devices::apply_devices(
+                &self.full_path,
+                controller_opt.resources.devices(),
+            ) {
+                Ok(()) => {}
+                // Like runc, treat device rules as best effort in rootless mode instead of
+                // failing the container.
+                Err(err) if self.rootless => {
+                    tracing::warn!(
+                        "rootless cgroup: cannot apply device rules to {:?}: {err}; \
+                         skipping device cgroup",
+                        self.full_path
+                    );
+                }
+                Err(err) => return Err(err.into()),
             }
-            Err(err) => return Err(err.into()),
         }
 
         Ok(())
