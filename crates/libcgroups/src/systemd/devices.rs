@@ -401,7 +401,7 @@ Block devices:
     #[test]
     fn test_blacklist_with_deny_rule_leaves_devices_to_ebpf() {
         // DeviceAllow cannot express the deny, so the unit gets auto with no DeviceAllow
-        // and the eBPF filter alone enforces the rules.
+        // and the rules are left to the eBPF filter.
         let allow_all = LinuxDeviceCgroupBuilder::default()
             .typ(LinuxDeviceType::A)
             .allow(true)
@@ -682,9 +682,8 @@ Block devices:
 
     #[test]
     fn test_deny_rule_leaves_devices_to_ebpf() {
-        // The deny takes back the write the default rules allow on /dev/null. DeviceAllow
-        // cannot say that, so the unit gets auto with no DeviceAllow and the eBPF filter
-        // enforces it.
+        // A deny on /dev/null, which the default rules allow, still counts as a deny, so the
+        // unit gets auto with no DeviceAllow.
         let allow_null = LinuxDeviceCgroupBuilder::default()
             .typ(LinuxDeviceType::C)
             .major(1_i64)
