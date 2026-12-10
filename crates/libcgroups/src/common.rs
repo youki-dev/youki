@@ -13,6 +13,7 @@ use oci_spec::runtime::{
 };
 
 use super::stats::Stats;
+use super::systemd::cgroups_path::CgroupsPath;
 use super::{systemd, v1, v2};
 
 pub const CGROUP_PROCS: &str = "cgroup.procs";
@@ -605,6 +606,32 @@ pub(crate) fn clean_cgroup_path(path: &Path) -> PathBuf {
     cleaned
 }
 
+/// Returns the trailing sub-cgroup after the landlord cgroup within an
+/// init process cgroup path.
+pub fn infer_sub_cgroup(landlord_cgroup_path: &Path, init_cgroup_pathname: &str) -> Option<String> {
+    if landlord_cgroup_path.is_relative()
+        && let Ok(systemd_cgroup_path) = CgroupsPath::try_from(landlord_cgroup_path)
+    {
+        // systemd manager
+        return systemd_cgroup_path.infer_sub_cgroup(init_cgroup_pathname);
+    }
+
+    // cgroupfs manager
+    let mut landlord = clean_cgroup_path(landlord_cgroup_path);
+    if landlord.is_relative() {
+        landlord = PathBuf::from("/").join(landlord);
+    }
+
+    let proc_path = clean_cgroup_path(Path::new(init_cgroup_pathname));
+
+    let suffix = proc_path.strip_prefix(&landlord).ok()?;
+    if suffix.as_os_str().is_empty() {
+        return None;
+    }
+
+    suffix.to_str()?.to_owned().into()
+}
+
 #[cfg(any(feature = "cgroupsv2_devices", feature = "v1"))]
 pub(crate) fn default_allow_devices() -> Vec<LinuxDeviceCgroup> {
     vec![
@@ -900,6 +927,34 @@ mod tests {
                 root.join_safely(input).unwrap(),
                 PathBuf::from(expected),
                 "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_infer_sub_cgroup() {
+        let cases = [
+            ("/docker/id", "/docker/id/init", Some("init")),
+            ("/docker/id", "/docker/id", None),
+            ("/docker/id", "/docker/other/init", None),
+            ("/test", "/test-foo/init", None),
+            ("docker/id", "/docker/id/init", Some("init")),
+            ("/a/./b", "/a/b/init", Some("init")),
+            ("/a/b/../c", "/a/c/init", Some("init")),
+            (":youki:id", "/youki-id.scope/init", Some("init")),
+            (
+                "system.slice:docker:id",
+                "/system.slice/docker-id.scope/a/b",
+                Some("a/b"),
+            ),
+            ("a:b:c:d", "/a/b/c/d/init", None),
+            ("/docker/id", "", None),
+        ];
+        for (landlord, init, expected) in cases {
+            assert_eq!(
+                infer_sub_cgroup(Path::new(landlord), init).as_deref(),
+                expected,
+                "landlord: {landlord:?}"
             );
         }
     }
