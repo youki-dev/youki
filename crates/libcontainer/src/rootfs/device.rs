@@ -11,7 +11,7 @@ use nix::unistd::{Gid, Uid, close};
 use oci_spec::runtime::LinuxDevice;
 use pathrs::Root;
 
-use super::utils::to_sflag;
+use super::utils::{mkdir_all, to_sflag};
 use crate::syscall::Syscall;
 use crate::syscall::syscall::create_syscall;
 use crate::utils::PathBufExt;
@@ -216,7 +216,7 @@ fn create_container_dev_path(rootfs: &Path, dev: &LinuxDevice) -> Result<PathBuf
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         Root::open(rootfs)
-            .and_then(|root| root.mkdir_all(parent, &Permissions::from_mode(0o755)))
+            .and_then(|root| mkdir_all(&root, parent, &Permissions::from_mode(0o755)))
             .inspect_err(|err| {
                 tracing::error!(
                     "failed to create parent dir of {:?}: {}",

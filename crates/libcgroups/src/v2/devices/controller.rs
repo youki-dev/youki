@@ -12,7 +12,7 @@ use oci_spec::runtime::LinuxDeviceCgroup;
 use super::bpf::BpfError;
 use super::program::ProgramError;
 use super::*;
-use crate::common::{ControllerOpt, default_allow_devices, default_devices};
+use crate::common::ControllerOpt;
 use crate::v2::controller::Controller;
 
 const LICENSE: &str = "Apache";
@@ -56,32 +56,20 @@ impl Devices {
     ) -> Result<(), DevicesControllerError> {
         tracing::debug!("Apply Devices cgroup config");
 
-        // FIXME: should we start as "deny all"?
-        let mut emulator = emulator::Emulator::with_default_allow(false);
-
-        // FIXME: apply user-defined and default rules in which order?
-        if let Some(devices) = linux_devices {
-            for d in devices {
-                tracing::debug!("apply user defined rule: {:?}", d);
-                emulator.add_rule(d);
-            }
-        }
-
-        for d in [
-            default_devices().iter().map(|d| d.into()).collect(),
-            default_allow_devices(),
-        ]
-        .concat()
-        {
-            tracing::debug!("apply default rule: {:?}", d);
-            emulator.add_rule(&d);
-        }
+        let emulator = emulator::Emulator::from_spec(linux_devices.as_deref().unwrap_or_default());
 
         let prog = program::Program::from_rules(&emulator.rules, emulator.default_allow)?;
 
-        // Increase `ulimit -l` limit to avoid BPF_PROG_LOAD error (#2167).
+        // Increase `ulimit -l` limit to avoid BPF_PROG_LOAD error (#2167) on kernels
+        // before 5.11. Newer kernels charge BPF memory to the memory cgroup instead,
+        // so a process without CAP_SYS_RESOURCE can still load the program.
         // This limit is not inherited into the container.
-        bpf_prog::bump_memlock_rlimit()?;
+        if let Err(err) = bpf_prog::bump_memlock_rlimit() {
+            tracing::debug!(
+                ?err,
+                "could not raise RLIMIT_MEMLOCK, loading the program anyway"
+            );
+        }
         let prog_fd = bpf_prog::load(LICENSE, prog.bytecodes())?;
 
         // FIXME: simple way to attach BPF program
@@ -152,6 +140,36 @@ mod tests {
         query.expect().once().returning(|_| Ok(vec![]));
         attach.expect().once().returning(|_, _| Ok(()));
         detach2.expect().never();
+
+        // act
+        Devices::apply_devices(tmp.path(), &Some(vec![a_type])).expect("Could not apply devices");
+    }
+
+    #[test]
+    #[serial(bpf)] // mock contexts are shared
+    fn test_apply_devices_without_memlock_bump() {
+        // arrange
+        let (tmp, _) = setup("some.value");
+        let a_type = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::A)
+            .build()
+            .unwrap();
+        let file_descriptor: RawFd = 6;
+
+        // expect: the limit cannot be raised, and the program is still loaded and attached
+        let bump_memlock_rlimit = mock_prog::bump_memlock_rlimit_context();
+        let load = mock_prog::load_context();
+        let query = mock_prog::query_context();
+        let attach = mock_prog::attach_context();
+        bump_memlock_rlimit
+            .expect()
+            .once()
+            .returning(|| Err(BpfError::FailedToIncreaseRLimit));
+        load.expect()
+            .once()
+            .returning(move |_, _| Ok(file_descriptor));
+        query.expect().once().returning(|_| Ok(vec![]));
+        attach.expect().once().returning(|_, _| Ok(()));
 
         // act
         Devices::apply_devices(tmp.path(), &Some(vec![a_type])).expect("Could not apply devices");

@@ -76,10 +76,13 @@ fn run_command(bundle_root: &Path, id: &str) -> Command {
     command
 }
 
-// The container pty runs with -onlcr (like runc), so at most a single \r\n
-// line ending remains, which str::lines() already strips.
+// The line can pass through two ptys that each translate \n to \r\n (the container's
+// and the test's own), so it can arrive with more than one trailing CR, and
+// str::lines() strips only one. Compare after trimming them all.
 fn saw_line(stdout: &str, marker: &str) -> bool {
-    stdout.lines().any(|line| line == marker)
+    stdout
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == marker)
 }
 
 // Shell that polls `stty size` (~5s) until `want` appears, then echoes "<marker>=<last size>".
@@ -295,3 +298,38 @@ pub fn get_terminal_test() -> TestGroup {
 }
 
 test_framework::register_test_group!(get_terminal_test);
+
+#[cfg(test)]
+mod saw_line_tests {
+    use super::saw_line;
+
+    #[test]
+    fn matches_a_line_with_a_single_crlf() {
+        assert!(saw_line("TTY\r\n", "TTY"));
+        assert!(saw_line("TTY\n", "TTY"));
+    }
+
+    #[test]
+    fn matches_a_line_with_doubled_carriage_returns() {
+        // A second \n -> \r\n translation in the pty chain can deliver "TTY\r\r\n".
+        let output = "TTY\r\r\n";
+        assert!(
+            saw_line(output, "TTY"),
+            "expected marker in {output:?}, lines: {:?}",
+            output.lines().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn matches_the_marker_line_among_others() {
+        assert!(saw_line("boot\r\nTTY\r\r\nrest\r\n", "TTY"));
+    }
+
+    #[test]
+    fn rejects_other_lines() {
+        assert!(!saw_line("xTTY\r\r\n", "TTY"));
+        assert!(!saw_line("TT\r\r\n", "TTY"));
+        assert!(!saw_line("TTY extra\r\n", "TTY"));
+        assert!(!saw_line("TTY \r\n", "TTY"));
+    }
+}

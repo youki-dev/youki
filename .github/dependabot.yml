@@ -1,5 +1,11 @@
 version: 2
 updates:
+  - package-ecosystem: npm
+    directory: "/docs"
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-type: direct
   - package-ecosystem: cargo
     directory: "."
     schedule:
