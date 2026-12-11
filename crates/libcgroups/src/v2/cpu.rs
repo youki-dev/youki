@@ -107,6 +107,37 @@ impl StatsProvider for Cpu {
     }
 }
 
+// Convert CPU shares (cgroup v1) into CPU weight (cgroup v2).
+// cgroup v1 shares span [2, 262_144] with a default of 1_024.
+// cgroup v2 weight spans [1, 10_000] with a default of 100.
+// A shares value of 0 keeps the field unset.
+// The quadratic fit mirrors runc's mapping to keep extrema and defaults.
+// For reference, see:
+// https://github.com/opencontainers/runc/releases/tag/v1.3.2
+// https://github.com/opencontainers/cgroups/pull/20
+pub(crate) fn convert_shares_to_cgroup2(shares: u64) -> u64 {
+    if shares == 0 {
+        return 0;
+    }
+
+    const MIN_SHARES: u64 = 2;
+    const MAX_SHARES: u64 = 262_144;
+
+    if shares <= MIN_SHARES {
+        return 1;
+    }
+
+    if shares >= MAX_SHARES {
+        return MAX_CPU_WEIGHT;
+    }
+
+    let log_shares = (shares as f64).log2();
+    let exponent = (log_shares * log_shares + 125.0 * log_shares) / 612.0 - 7.0 / 34.0;
+    let weight = (10f64.powf(exponent)).ceil() as u64;
+
+    weight.clamp(1, MAX_CPU_WEIGHT)
+}
+
 impl Cpu {
     fn apply(path: &Path, cpu: &LinuxCpu) -> Result<(), V2CpuControllerError> {
         if Self::is_realtime_requested(cpu) {
@@ -119,7 +150,7 @@ impl Cpu {
         }
 
         if let Some(mut shares) = cpu.shares() {
-            shares = Self::convert_shares_to_cgroup2(shares);
+            shares = convert_shares_to_cgroup2(shares);
             if shares != 0 {
                 // will result in Erno 34 (numerical result out of range) otherwise
                 common::write_cgroup_file(path.join(CGROUP_CPU_WEIGHT), shares)?;
@@ -157,37 +188,6 @@ impl Cpu {
         Ok(())
     }
 
-    // Convert CPU shares (cgroup v1) into CPU weight (cgroup v2).
-    // cgroup v1 shares span [2, 262_144] with a default of 1_024.
-    // cgroup v2 weight spans [1, 10_000] with a default of 100.
-    // A shares value of 0 keeps the field unset.
-    // The quadratic fit mirrors runc's mapping to keep extrema and defaults.
-    // For reference, see:
-    // https://github.com/opencontainers/runc/releases/tag/v1.3.2
-    // https://github.com/opencontainers/cgroups/pull/20
-    fn convert_shares_to_cgroup2(shares: u64) -> u64 {
-        if shares == 0 {
-            return 0;
-        }
-
-        const MIN_SHARES: u64 = 2;
-        const MAX_SHARES: u64 = 262_144;
-
-        if shares <= MIN_SHARES {
-            return 1;
-        }
-
-        if shares >= MAX_SHARES {
-            return MAX_CPU_WEIGHT;
-        }
-
-        let log_shares = (shares as f64).log2();
-        let exponent = (log_shares * log_shares + 125.0 * log_shares) / 612.0 - 7.0 / 34.0;
-        let weight = (10f64.powf(exponent)).ceil() as u64;
-
-        weight.clamp(1, MAX_CPU_WEIGHT)
-    }
-
     fn is_realtime_requested(cpu: &LinuxCpu) -> bool {
         if cpu.realtime_period().is_some() {
             return true;
@@ -221,6 +221,28 @@ mod tests {
     use super::*;
     use crate::stats::{CpuThrottling, CpuUsage};
     use crate::test::{set_fixture, setup};
+
+    #[test]
+    fn test_convert_shares_to_cgroup2() {
+        let cases = [
+            (0, 0),
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (1024, 100),
+            (262143, 10000),
+            (262144, 10000),
+            (262145, 10000),
+        ];
+
+        for (shares, expected) in cases {
+            assert_eq!(
+                convert_shares_to_cgroup2(shares),
+                expected,
+                "shares={shares}"
+            );
+        }
+    }
 
     #[test]
     fn test_set_valid_shares() {
