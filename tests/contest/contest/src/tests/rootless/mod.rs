@@ -13,7 +13,7 @@ use oci_spec::runtime::{ProcessBuilder, Spec};
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
 use crate::utils::test_utils::CreateOptions;
-use crate::utils::{is_runtime_runc, test_inside_container};
+use crate::utils::{is_cgroup_v2, is_runtime_runc, test_inside_container};
 
 // Asks the kernel instead of reading sysctls. The limit can come from
 // kernel.unprivileged_userns_clone, from user.max_user_namespaces of this or any ancestor
@@ -42,9 +42,14 @@ fn missing_prerequisite() -> Option<&'static str> {
         return Some("cannot create a user namespace");
     }
     // runc uses cgroupfs here; youki uses the systemd cgroup manager for a container
-    // with its own user namespace, through the user session bus
+    // with its own user namespace, through the user session bus. That is only on cgroup
+    // v2: on a legacy or hybrid host youki takes the v1 manager, which has no rootless
+    // fallback
     if is_runtime_runc() {
         return None;
+    }
+    if !is_cgroup_v2() {
+        return Some("needs cgroup v2");
     }
     if !Path::new("/run/systemd/system").is_dir() {
         return Some("systemd is not running");
