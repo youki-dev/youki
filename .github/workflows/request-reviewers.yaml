@@ -1,0 +1,41 @@
+name: 👀 Request reviewers
+
+on:
+  # No checkout here, so running with the base repository's token on fork PRs is safe.
+  pull_request_target:
+    types: [opened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: "Pull request number"
+        required: true
+        type: number
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'youki-dev/youki' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (!github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot'))
+    steps:
+      - name: Generate token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          permission-pull-requests: write
+      # Each team's code review settings pick one member (load balance).
+      # youki always gives a committer, so every PR has someone who can merge it.
+      # youki-maintainers (parent of youki and youki-reviewer) gives one more from either team.
+      - name: Request a committer and one more maintainer
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number || inputs.number }}
+        # Request youki first, so the committer is already requested when youki-maintainers picks.
+        run: |
+          for team in youki youki-maintainers; do
+            gh api -X POST "repos/$GH_REPO/pulls/$NUMBER/requested_reviewers" -f "team_reviewers[]=$team" > /dev/null
+          done
