@@ -4,6 +4,8 @@ use nix::sys::signal::{self};
 use super::{Container, ContainerStatus};
 use crate::error::LibcontainerError;
 use crate::signal::Signal;
+use crate::syscall::syscall::create_syscall;
+use crate::utils::rootless_required;
 
 impl Container {
     /// Sends the specified signal to the container init process
@@ -29,9 +31,21 @@ impl Container {
     /// ```
     pub fn kill<S: Into<Signal>>(&mut self, signal: S, all: bool) -> Result<(), LibcontainerError> {
         self.refresh_status()?;
+        let signal = signal.into().into_raw();
+        // Without a PID namespace of its own, killing the init process does
+        // not take the other processes of the container with it, so SIGKILL
+        // goes to every process in the cgroup, as runc does.
+        let shared_pid_ns_kill =
+            !all && signal == signal::Signal::SIGKILL && self.spec()?.shared_pid_ns;
         match self.can_kill() {
+            true if shared_pid_ns_kill => {
+                self.kill_shared_pid_ns(signal)?;
+            }
             true => {
                 self.do_kill(signal, all)?;
+            }
+            false if shared_pid_ns_kill && self.status() == ContainerStatus::Stopped => {
+                self.kill_shared_pid_ns(signal)?;
             }
             false if all && self.status() == ContainerStatus::Stopped => {
                 self.do_kill(signal, all)?;
@@ -54,6 +68,20 @@ impl Container {
             self.kill_all_processes(signal)
         } else {
             self.kill_one_process(signal)
+        }
+    }
+
+    fn kill_shared_pid_ns(&self, signal: signal::Signal) -> Result<(), LibcontainerError> {
+        match self.kill_all_processes(signal) {
+            Ok(()) => Ok(()),
+            // A rootless container may have been left in its parent cgroup
+            // when it could not create its own, so fall back to killing
+            // only the init process, as runc does.
+            Err(err) if rootless_required(&*create_syscall()).unwrap_or(false) => {
+                tracing::warn!(id = ?self.id(), ?err, "failed to kill all processes, possibly due to lack of cgroup; killing the init process only");
+                self.kill_one_process(signal)
+            }
+            Err(err) => Err(err),
         }
     }
 
