@@ -275,17 +275,11 @@ impl ContainerBuilderImpl {
 
 /// Returns true if we join an existing namespace, like runc's check.
 fn joins_existing_namespaces(linux: &Linux) -> bool {
-    let namespaces = match linux.namespaces() {
-        Some(namespaces) => namespaces,
-        None => return false,
-    };
-    for ns in namespaces {
-        if ns.path().is_some() {
-            return true;
-        }
-    }
-
-    false
+    linux
+        .namespaces()
+        .iter()
+        .flatten()
+        .any(|ns| ns.path().is_some())
 }
 
 #[cfg(test)]
@@ -300,10 +294,25 @@ mod tests {
         LinuxNamespaceBuilder::default().typ(typ).build().unwrap()
     }
 
+    fn existing_namespace(typ: LinuxNamespaceType, path: &str) -> LinuxNamespace {
+        LinuxNamespaceBuilder::default()
+            .typ(typ)
+            .path(PathBuf::from(path))
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn test_no_namespaces_does_not_join() {
         let mut linux = Linux::default();
         linux.set_namespaces(None);
+        assert!(!joins_existing_namespaces(&linux));
+    }
+
+    #[test]
+    fn test_empty_namespaces_does_not_join() {
+        let mut linux = Linux::default();
+        linux.set_namespaces(Some(vec![]));
         assert!(!joins_existing_namespaces(&linux));
     }
 
@@ -322,11 +331,17 @@ mod tests {
         let mut linux = Linux::default();
         linux.set_namespaces(Some(vec![
             new_namespace(LinuxNamespaceType::Pid),
-            LinuxNamespaceBuilder::default()
-                .typ(LinuxNamespaceType::Network)
-                .path(PathBuf::from("/proc/1234/ns/net"))
-                .build()
-                .unwrap(),
+            existing_namespace(LinuxNamespaceType::Network, "/proc/1234/ns/net"),
+        ]));
+        assert!(joins_existing_namespaces(&linux));
+    }
+
+    #[test]
+    fn test_all_namespaces_with_path_joins() {
+        let mut linux = Linux::default();
+        linux.set_namespaces(Some(vec![
+            existing_namespace(LinuxNamespaceType::Pid, "/proc/1234/ns/pid"),
+            existing_namespace(LinuxNamespaceType::Network, "/proc/1234/ns/net"),
         ]));
         assert!(joins_existing_namespaces(&linux));
     }
