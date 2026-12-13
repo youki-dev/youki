@@ -9,10 +9,9 @@ use oci_spec::runtime::{
 };
 use test_framework::{TestResult, test_result};
 
-use crate::utils::test_utils::runtime_command;
-use crate::utils::{
-    generate_uuid, prepare_bundle, set_config, update_container, wait_for_file_content,
-};
+use super::update_container_and_wait;
+use crate::utils::test_utils::check_container_created;
+use crate::utils::{start_container, test_outside_container, wait_for_file_content};
 
 fn create_spec(
     cgroup_name: &str,
@@ -115,15 +114,12 @@ pub(crate) fn update_devices_minimal_transition_rules_test() -> TestResult {
     );
     let mut spec = test_result!(create_spec(CGROUP_NAME, resources, vec![kmsg], process));
 
-    let id = generate_uuid().to_string();
-    let bundle = test_result!(prepare_bundle());
-    let sync_dir = bundle.path().join("probe-sync");
-    test_result!(
-        fs::create_dir(&sync_dir).context("failed to create probe synchronization directory")
+    let sync_dir = test_result!(
+        tempfile::tempdir().context("failed to create probe synchronization directory")
     );
     let sync_mount = test_result!(
         MountBuilder::default()
-            .source(&sync_dir)
+            .source(sync_dir.path())
             .destination("/probe-sync")
             .options(vec!["bind".to_string(), "rw".to_string()])
             .build()
@@ -132,61 +128,50 @@ pub(crate) fn update_devices_minimal_transition_rules_test() -> TestResult {
     let mut mounts = spec.mounts().clone().unwrap_or_default();
     mounts.push(sync_mount);
     spec.set_mounts(Some(mounts));
-    test_result!(set_config(&bundle, &spec));
+    test_outside_container(&spec, &|data| {
+        test_result!(check_container_created(&data));
 
-    let dir = bundle.path();
-    let result = (|| -> Result<()> {
-        let status = runtime_command(dir)
-            .args(["run", "-d", "--bundle"])
-            .arg(dir.join("bundle"))
-            .arg(&id)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .status()
-            .context("failed to run container")?;
-        if !status.success() {
-            return Err(anyhow!("container run failed ({status})"));
+        let id = &data.id;
+        let dir = &data.bundle;
+        let sync_dir = sync_dir.path();
+        let start_result = start_container(id, dir).unwrap().wait().unwrap();
+        if !start_result.success() {
+            return TestResult::Failed(anyhow!("container start failed"));
         }
 
         let timeout = std::time::Duration::from_secs(10);
         let poll_interval = std::time::Duration::from_millis(10);
-        wait_for_file_content(&sync_dir.join("ready"), "ready", timeout, poll_interval)
-            .context("probe did not become ready")?;
+        test_result!(
+            wait_for_file_content(&sync_dir.join("ready"), "ready", timeout, poll_interval)
+                .context("probe did not become ready")
+        );
 
         // Trigger an update. This update doesn't actually change the device rules,
         // but it will trigger the devices cgroup code to reapply the current rules.
         // We trigger the update a few times to make sure we hit the race.
         for iteration in 1..=30 {
-            let mut update_result = update_container(&id, dir, &["--pids-limit", "30"])?;
-            if !update_result.wait()?.success() {
-                return Err(anyhow!("container update failed on iteration {iteration}"));
-            }
+            test_result!(
+                update_container_and_wait(id, dir, &["--pids-limit", "30"])
+                    .with_context(|| format!("container update failed on iteration {iteration}"))
+            );
         }
 
         // Wait until the shell has completed any in-flight probe.
-        fs::write(sync_dir.join("stop"), "stop").context("failed to stop probe")?;
-        wait_for_file_content(&sync_dir.join("done"), "done", timeout, poll_interval)
-            .context("probe did not stop")?;
+        test_result!(fs::write(sync_dir.join("stop"), "stop").context("failed to stop probe"));
+        test_result!(
+            wait_for_file_content(&sync_dir.join("done"), "done", timeout, poll_interval)
+                .context("probe did not stop")
+        );
 
         // There should have been no output from the probes.
-        let output = fs::read(sync_dir.join("output")).context("failed to read probe output")?;
+        let output =
+            test_result!(fs::read(sync_dir.join("output")).context("failed to read probe output"));
         if !output.is_empty() {
-            return Err(anyhow!(
+            return TestResult::Failed(anyhow!(
                 "device access changed during update: {}",
                 String::from_utf8_lossy(&output)
             ));
         }
-        Ok(())
-    })();
-
-    // Clean up even if starting the container or checking its output failed.
-    let cleanup = runtime_command(dir)
-        .args(["delete", "--force", &id])
-        .status()
-        .context("failed to delete container");
-    test_result!(result);
-    if !test_result!(cleanup).success() {
-        return TestResult::Failed(anyhow!("container delete failed"));
-    }
-    TestResult::Passed
+        TestResult::Passed
+    })
 }
