@@ -11,8 +11,7 @@ use test_framework::{TestResult, test_result};
 
 use crate::utils::test_utils::runtime_command;
 use crate::utils::{
-    generate_uuid, get_runtime_path, prepare_bundle, run_container_with_console, set_config,
-    update_container, wait_for_file_content,
+    generate_uuid, prepare_bundle, set_config, update_container, wait_for_file_content,
 };
 
 fn create_spec(
@@ -100,6 +99,7 @@ pub(crate) fn update_devices_minimal_transition_rules_test() -> TestResult {
                 "sh".to_string(),
                 "-c".to_string(),
                 concat!(
+                    "exec > /probe-sync/output 2>&1; ",
                     "head -c 100 /dev/kmsg 2> /dev/null; ",
                     "echo ready > /probe-sync/ready; ",
                     "while [ ! -e /probe-sync/stop ]; do ",
@@ -108,7 +108,7 @@ pub(crate) fn update_devices_minimal_transition_rules_test() -> TestResult {
                 )
                 .to_string(),
             ])
-            .terminal(true)
+            .terminal(false)
             .capabilities(capabilities)
             .build()
             .context("failed to build process")
@@ -135,15 +135,18 @@ pub(crate) fn update_devices_minimal_transition_rules_test() -> TestResult {
     test_result!(set_config(&bundle, &spec));
 
     let dir = bundle.path();
-    let output_path = dir.join("output");
-    let output_file = test_result!(
-        fs::File::create(&output_path).context("failed to create console output file")
-    );
-
     let result = (|| -> Result<()> {
-        let mut console =
-            run_container_with_console(get_runtime_path(), dir, &id, Some(output_file))?
-                .context("missing console receiver")?;
+        let status = runtime_command(dir)
+            .args(["run", "-d", "--bundle"])
+            .arg(dir.join("bundle"))
+            .arg(&id)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .status()
+            .context("failed to run container")?;
+        if !status.success() {
+            return Err(anyhow!("container run failed ({status})"));
+        }
 
         let timeout = std::time::Duration::from_secs(10);
         let poll_interval = std::time::Duration::from_millis(10);
@@ -160,16 +163,18 @@ pub(crate) fn update_devices_minimal_transition_rules_test() -> TestResult {
             }
         }
 
-        // Keep capturing until the shell has completed any in-flight probe.
+        // Wait until the shell has completed any in-flight probe.
         fs::write(sync_dir.join("stop"), "stop").context("failed to stop probe")?;
         wait_for_file_content(&sync_dir.join("done"), "done", timeout, poll_interval)
             .context("probe did not stop")?;
 
-        // There should have been no output from the container.
-        console.finish()?;
-        let output = fs::read(&output_path).context("failed to read container output")?;
+        // There should have been no output from the probes.
+        let output = fs::read(sync_dir.join("output")).context("failed to read probe output")?;
         if !output.is_empty() {
-            return Err(anyhow!("device access changed during update"));
+            return Err(anyhow!(
+                "device access changed during update: {}",
+                String::from_utf8_lossy(&output)
+            ));
         }
         Ok(())
     })();
