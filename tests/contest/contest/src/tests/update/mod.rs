@@ -108,6 +108,12 @@ pub fn get_update_test() -> TestGroup {
         Box::new(pids_limit::update_pids_limit_test),
     );
 
+    let update_stopped_container_test = ConditionalTest::new(
+        "update_stopped_container_test",
+        Box::new(|| is_cgroup_v2_with_controller(ControllerType::Pids)),
+        Box::new(pids_limit::update_stopped_container_test),
+    );
+
     let update_blkio_weight_test = ConditionalTest::new(
         "update_blkio_weight_test",
         Box::new(can_run_blkio_update),
@@ -190,6 +196,7 @@ pub fn get_update_test() -> TestGroup {
         Box::new(update_cgroup_v2_common_limits_test),
         Box::new(update_cpu_limits_test),
         Box::new(update_pids_limit_test),
+        Box::new(update_stopped_container_test),
         Box::new(update_blkio_weight_test),
         Box::new(cpu_burst_test),
         Box::new(set_cpu_period_without_quota_test),
