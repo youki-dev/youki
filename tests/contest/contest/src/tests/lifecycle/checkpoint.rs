@@ -558,6 +558,7 @@ pub fn checkpoint_tcp_skip_in_flight() -> TestResult {
         format!(
             "until ip addr show lo | grep -q 127.0.0.1; do sleep 0.1; done; \
              tcpsvd -c 0 0.0.0.0 {PORT} sleep 100000 & \
+             until netstat -ltn | grep -q ':{PORT} '; do sleep 0.1; done; \
              sleep 100000 | nc 127.0.0.1 {PORT} & \
              while true; do sleep 1; done"
         ),
