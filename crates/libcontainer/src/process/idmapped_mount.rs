@@ -7,11 +7,11 @@
 //! `goCreateMountSources` in `libcontainer/process_linux.go`.
 
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::mpsc;
-use std::{fs, mem, thread};
+use std::{mem, thread};
 
 use nix::errno::Errno;
 use nix::fcntl::OFlag;
@@ -19,6 +19,9 @@ use nix::sched::CloneFlags;
 use nix::sys::wait::waitpid;
 use nix::unistd::{ForkResult, Pid, fork, pipe2, read, write};
 use oci_spec::runtime::{LinuxIdMapping, Spec};
+use pathrs::error::ErrorKind;
+use pathrs::flags::OpenFlags;
+use pathrs::procfs::{ProcfsBase, ProcfsHandle};
 
 use crate::container::mount_validation::is_idmap_requested;
 use crate::process::args::ContainerType;
@@ -32,6 +35,8 @@ pub enum IdmappedMountError {
     JoinMountNamespace(String),
     #[error("failed to create user namespace for mount id-mappings: {0}")]
     CreateUserNamespace(String),
+    #[error("failed to open host procfs for idmapped mounts: {0}")]
+    OpenHostProcfs(String),
     #[error("invalid idmapped mount request: {0}")]
     InvalidRequest(String),
     #[error("idmapped mounts require open_tree/mount_setattr support (Linux 5.12+)")]
@@ -73,6 +78,10 @@ impl MountFdService {
     /// that namespace only after the main process learns its pid, but is
     /// guaranteed to be inside by the time rootfs setup sends `AskMountFd`.
     pub(crate) fn start(init_pid: Pid, syscall: SyscallType) -> Result<Self> {
+        // Keep a handle to the host procfs before the worker joins init's
+        // mount namespace.
+        let procfs = ProcfsHandle::new()
+            .map_err(|err| IdmappedMountError::OpenHostProcfs(err.to_string()))?;
         // Main process -> worker: one request per idmapped mount.
         let (request_tx, request_rx) = mpsc::channel::<MountMsg>();
         // Worker -> main process: the mount fd or error for each request.
@@ -99,7 +108,7 @@ impl MountFdService {
                         .map_err(|err| err.to_string())
                 });
                 let reply = match joined {
-                    Ok(()) => create_idmapped_mount_fd(syscall.as_ref(), &msg, init_pid),
+                    Ok(()) => create_idmapped_mount_fd(syscall.as_ref(), &procfs, &msg, init_pid),
                     Err(err) => Err(IdmappedMountError::JoinMountNamespace(err.clone())),
                 };
                 // Worker -> main process: main forwards the result to init.
@@ -145,6 +154,7 @@ fn join_init_mount_namespace(syscall: &dyn Syscall, init_pid: Pid) -> Result<()>
 /// ready to be installed with move_mount(2).
 fn create_idmapped_mount_fd(
     syscall: &dyn Syscall,
+    procfs: &ProcfsHandle,
     msg: &MountMsg,
     init_pid: Pid,
 ) -> Result<OwnedFd> {
@@ -155,8 +165,8 @@ fn create_idmapped_mount_fd(
         MountIdMapUsernsSource::Mappings {
             uid_mappings,
             gid_mappings,
-        } => create_userns_fd(uid_mappings, gid_mappings)?,
-        MountIdMapUsernsSource::ContainerUserns => open_user_namespace(init_pid)?,
+        } => create_userns_fd(procfs, uid_mappings, gid_mappings)?,
+        MountIdMapUsernsSource::ContainerUserns => open_user_namespace(procfs, init_pid)?,
     };
 
     let source = msg.source.to_str().ok_or_else(|| {
@@ -216,6 +226,7 @@ fn release_userns_helper(release_write: &OwnedFd) {
 /// namespace alive. The worker cannot unshare it itself without losing the
 /// host privileges that mount_setattr(2) then needs.
 fn create_userns_fd(
+    procfs: &ProcfsHandle,
     uid_mappings: &[LinuxIdMapping],
     gid_mappings: &[LinuxIdMapping],
 ) -> Result<OwnedFd> {
@@ -264,8 +275,8 @@ fn create_userns_fd(
             };
             let unshared = matches!(ready, Ok(1)) && buf[0] == 1;
             let result = if unshared {
-                write_userns_mappings(child, uid_mappings, gid_mappings)
-                    .and_then(|()| open_user_namespace(child))
+                write_userns_mappings(procfs, child, uid_mappings, gid_mappings)
+                    .and_then(|()| open_user_namespace(procfs, child))
             } else {
                 Err(IdmappedMountError::CreateUserNamespace(
                     "user namespace helper process failed to unshare".to_string(),
@@ -287,27 +298,44 @@ fn create_userns_fd(
 }
 
 fn write_userns_mappings(
+    procfs: &ProcfsHandle,
     pid: Pid,
     uid_mappings: &[LinuxIdMapping],
     gid_mappings: &[LinuxIdMapping],
 ) -> Result<()> {
+    let procfs_base = procfs_base_for_pid(pid)?;
     // Required before an unprivileged process may write the gid map, see
     // user_namespaces(7). ENOENT means the kernel predates the file.
-    let setgroups_path = format!("/proc/{}/setgroups", pid.as_raw());
-    if let Err(err) = fs::write(&setgroups_path, "deny") {
-        if err.kind() != ErrorKind::NotFound {
+    match procfs.open(
+        procfs_base,
+        "setgroups",
+        OpenFlags::O_WRONLY | OpenFlags::O_CLOEXEC,
+    ) {
+        Ok(mut setgroups) => setgroups.write_all(b"deny").map_err(|err| {
+            IdmappedMountError::CreateUserNamespace(format!(
+                "write deny to /proc/{pid}/setgroups: {err}"
+            ))
+        })?,
+        Err(err) if err.kind() == ErrorKind::OsError(Some(libc::ENOENT)) => {}
+        Err(err) => {
             return Err(IdmappedMountError::CreateUserNamespace(format!(
-                "write deny to {setgroups_path}: {err}"
+                "open /proc/{pid}/setgroups: {err}"
             )));
         }
     }
 
-    write_id_mapping_file(pid, "uid_map", uid_mappings)?;
-    write_id_mapping_file(pid, "gid_map", gid_mappings)
+    write_id_mapping_file(procfs, pid, "uid_map", uid_mappings)?;
+    write_id_mapping_file(procfs, pid, "gid_map", gid_mappings)
 }
 
-fn write_id_mapping_file(pid: Pid, file_name: &str, mappings: &[LinuxIdMapping]) -> Result<()> {
+fn write_id_mapping_file(
+    procfs: &ProcfsHandle,
+    pid: Pid,
+    file_name: &str,
+    mappings: &[LinuxIdMapping],
+) -> Result<()> {
     use std::fmt::Write;
+    let procfs_base = procfs_base_for_pid(pid)?;
     let mut content = String::new();
     for mapping in mappings {
         let _ = writeln!(
@@ -318,20 +346,44 @@ fn write_id_mapping_file(pid: Pid, file_name: &str, mappings: &[LinuxIdMapping])
             mapping.size()
         );
     }
-    let path = format!("/proc/{}/{}", pid.as_raw(), file_name);
-    fs::write(&path, content)
-        .map_err(|err| IdmappedMountError::CreateUserNamespace(format!("write {path}: {err}")))
+    let mut file = procfs
+        .open(
+            procfs_base,
+            file_name,
+            OpenFlags::O_WRONLY | OpenFlags::O_CLOEXEC,
+        )
+        .map_err(|err| {
+            IdmappedMountError::CreateUserNamespace(format!("open /proc/{pid}/{file_name}: {err}"))
+        })?;
+    file.write_all(content.as_bytes()).map_err(|err| {
+        IdmappedMountError::CreateUserNamespace(format!("write /proc/{pid}/{file_name}: {err}"))
+    })
 }
 
-fn open_user_namespace(pid: Pid) -> Result<OwnedFd> {
-    let path = format!("/proc/{}/ns/user", pid.as_raw());
-    let file = File::open(&path)
-        .map_err(|err| IdmappedMountError::CreateUserNamespace(format!("open {path}: {err}")))?;
+fn open_user_namespace(procfs: &ProcfsHandle, pid: Pid) -> Result<OwnedFd> {
+    let procfs_base = procfs_base_for_pid(pid)?;
+    let file = procfs
+        .open_follow(
+            procfs_base,
+            "ns/user",
+            OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
+        )
+        .map_err(|err| {
+            IdmappedMountError::CreateUserNamespace(format!("open /proc/{pid}/ns/user: {err}"))
+        })?;
     Ok(file.into())
+}
+
+fn procfs_base_for_pid(pid: Pid) -> Result<ProcfsBase> {
+    let pid = u32::try_from(pid.as_raw()).map_err(|_| {
+        IdmappedMountError::CreateUserNamespace(format!("invalid process id: {pid}"))
+    })?;
+    Ok(ProcfsBase::ProcPid(pid))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use anyhow::Result;
@@ -360,6 +412,10 @@ mod tests {
             .as_any()
             .downcast_ref::<TestHelperSyscall>()
             .unwrap()
+    }
+
+    fn host_procfs() -> ProcfsHandle {
+        ProcfsHandle::new().unwrap()
     }
 
     fn own_id_mappings() -> (LinuxIdMapping, LinuxIdMapping) {
@@ -421,8 +477,9 @@ mod tests {
     fn create_idmapped_mount_fd_sets_idmap_attr() -> Result<()> {
         let syscall = create_syscall();
         let msg = container_userns_request(false);
+        let procfs = host_procfs();
 
-        let _fd = create_idmapped_mount_fd(syscall.as_ref(), &msg, Pid::this())?;
+        let _fd = create_idmapped_mount_fd(syscall.as_ref(), &procfs, &msg, Pid::this())?;
 
         let mock = mock_syscall(syscall.as_ref());
         let open_tree_args = mock.get_open_tree_args();
@@ -447,8 +504,9 @@ mod tests {
     fn create_idmapped_mount_fd_recursive_flags() -> Result<()> {
         let syscall = create_syscall();
         let msg = container_userns_request(true);
+        let procfs = host_procfs();
 
-        let _fd = create_idmapped_mount_fd(syscall.as_ref(), &msg, Pid::this())?;
+        let _fd = create_idmapped_mount_fd(syscall.as_ref(), &procfs, &msg, Pid::this())?;
 
         let mock = mock_syscall(syscall.as_ref());
         assert_eq!(
@@ -467,6 +525,7 @@ mod tests {
     fn create_idmapped_mount_fd_uses_mount_level_mappings() -> Result<()> {
         let (uid_mapping, gid_mapping) = own_id_mappings();
         let syscall = create_syscall();
+        let procfs = host_procfs();
         let msg = MountMsg {
             source: PathBuf::from("/src"),
             idmap: Some(MountIdMap {
@@ -479,7 +538,7 @@ mod tests {
             clone_mount_tree_recursively: false,
         };
 
-        let _fd = create_idmapped_mount_fd(syscall.as_ref(), &msg, Pid::this())?;
+        let _fd = create_idmapped_mount_fd(syscall.as_ref(), &procfs, &msg, Pid::this())?;
 
         let setattr_args = mock_syscall(syscall.as_ref()).get_mount_setattr_args();
         assert_eq!(setattr_args.len(), 1);
@@ -491,11 +550,13 @@ mod tests {
     #[test]
     fn create_idmapped_mount_fd_reports_missing_kernel_support() {
         let syscall = create_syscall();
+        let procfs = host_procfs();
         mock_syscall(syscall.as_ref())
             .set_ret_err(ArgName::OpenTree, || Err(SyscallError::Nix(Errno::ENOSYS)));
 
         let err = create_idmapped_mount_fd(
             syscall.as_ref(),
+            &procfs,
             &container_userns_request(false),
             Pid::this(),
         )
@@ -510,12 +571,14 @@ mod tests {
     #[test]
     fn create_idmapped_mount_fd_reports_missing_filesystem_support() {
         let syscall = create_syscall();
+        let procfs = host_procfs();
         mock_syscall(syscall.as_ref()).set_ret_err(ArgName::MountSetattr, || {
             Err(SyscallError::Nix(Errno::EINVAL))
         });
 
         let err = create_idmapped_mount_fd(
             syscall.as_ref(),
+            &procfs,
             &container_userns_request(false),
             Pid::this(),
         )
@@ -526,13 +589,14 @@ mod tests {
     #[test]
     fn create_userns_fd_rejects_empty_mappings() {
         let (uid_mapping, gid_mapping) = own_id_mappings();
+        let procfs = host_procfs();
 
         // Rejected before the fork, so no #[serial] needed.
-        let err = create_userns_fd(&[], &[gid_mapping]).unwrap_err();
+        let err = create_userns_fd(&procfs, &[], &[gid_mapping]).unwrap_err();
         assert!(
             matches!(err, IdmappedMountError::InvalidRequest(msg) if msg == "uid_map mappings are empty")
         );
-        let err = create_userns_fd(&[uid_mapping], &[]).unwrap_err();
+        let err = create_userns_fd(&procfs, &[uid_mapping], &[]).unwrap_err();
         assert!(
             matches!(err, IdmappedMountError::InvalidRequest(msg) if msg == "gid_map mappings are empty")
         );
@@ -542,8 +606,23 @@ mod tests {
     #[serial]
     fn create_userns_fd_returns_user_namespace() -> Result<()> {
         let (uid_mapping, gid_mapping) = own_id_mappings();
+        let procfs = host_procfs();
 
-        let userns_fd = create_userns_fd(&[uid_mapping], &[gid_mapping])?;
+        let userns_fd = create_userns_fd(&procfs, &[uid_mapping], &[gid_mapping])?;
+
+        let link = fs::read_link(format!("/proc/self/fd/{}", userns_fd.as_raw_fd()))?;
+        assert!(
+            link.to_string_lossy().starts_with("user:["),
+            "expected a user namespace fd, got {link:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_procfs_handle_opens_user_namespace() -> Result<()> {
+        let procfs = pathrs::procfs::ProcfsHandle::new()?;
+
+        let userns_fd = open_user_namespace(&procfs, Pid::this())?;
 
         let link = fs::read_link(format!("/proc/self/fd/{}", userns_fd.as_raw_fd()))?;
         assert!(
