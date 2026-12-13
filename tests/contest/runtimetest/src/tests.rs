@@ -1928,9 +1928,10 @@ fn spec_allows_device(
 }
 
 /// Opens each block device node the spec has the runtime create (`linux.devices`) and checks
-/// that reading it is allowed or denied as the spec's device cgroup rules say. Only block
-/// devices: the runtime's default rules (the same list in runc and youki) allow a few char
-/// devices whatever the spec says, so a char node cannot be checked from the spec alone.
+/// that reading and writing it are allowed or denied as the spec's device cgroup rules say.
+/// The write check opens the device without writing data. Only block devices: the runtime's
+/// default rules (the same list in runc and youki) allow a few char devices whatever the spec
+/// says, so a char node cannot be checked from the spec alone.
 pub fn validate_device_cgroup(spec: &Spec) {
     let block_nodes: Vec<_> = spec
         .linux()
@@ -1948,22 +1949,29 @@ pub fn validate_device_cgroup(spec: &Spec) {
     for node in block_nodes {
         let path = node.path();
         let (major, minor) = (node.major(), node.minor());
-        let expected = spec_allows_device(spec, LinuxDeviceType::B, major, minor, 'r');
-        let result = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path);
-        // The device cgroup answers before the driver does, so EPERM is the only error it
-        // can give; whether a disk with that number exists on the host is not the question.
-        let denied = matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EPERM));
-        if denied == expected {
-            eprintln!(
-                "error due to reading block device {} ({major}:{minor}) being {}, the spec's \
-                 device rules {} it: {result:?}",
-                path.display(),
-                if denied { "denied" } else { "allowed" },
-                if expected { "allow" } else { "deny" },
-            );
+        for (access, verb) in [('r', "reading"), ('w', "writing")] {
+            let expected = spec_allows_device(spec, LinuxDeviceType::B, major, minor, access);
+            let mut open_options = fs::OpenOptions::new();
+            open_options.custom_flags(libc::O_NONBLOCK);
+            if access == 'r' {
+                open_options.read(true);
+            } else {
+                open_options.write(true);
+            }
+            let result = open_options.open(path);
+            // The device cgroup answers before the driver does, so EPERM is the only error
+            // it can give; whether a disk with that number exists on the host is not the
+            // question.
+            let denied = matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EPERM));
+            if denied == expected {
+                eprintln!(
+                    "error due to {verb} block device {} ({major}:{minor}) being {}, the spec's \
+                     device rules {} it: {result:?}",
+                    path.display(),
+                    if denied { "denied" } else { "allowed" },
+                    if expected { "allow" } else { "deny" },
+                );
+            }
         }
     }
 }

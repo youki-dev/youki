@@ -16,6 +16,7 @@ mod container_kill;
 mod container_pause;
 mod container_resume;
 mod container_start;
+mod container_update;
 pub mod init_builder;
 pub mod mount_validation;
 pub mod state;

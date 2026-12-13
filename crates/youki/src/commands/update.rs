@@ -2,8 +2,6 @@ use std::path::PathBuf;
 use std::{fs, io};
 
 use anyhow::{Context, Result};
-use libcgroups::common::{CgroupManager, ControllerOpt};
-use libcgroups::{self};
 use libcontainer::oci_spec::runtime::{
     LinuxBlockIoBuilder, LinuxCpu, LinuxCpuBuilder, LinuxPidsBuilder, LinuxResources,
     LinuxResourcesBuilder,
@@ -11,10 +9,10 @@ use libcontainer::oci_spec::runtime::{
 use libcontainer::validator::Validator;
 use liboci_cli::Update;
 
-use crate::commands::create_cgroup_manager;
+use crate::commands::load_container;
 
 pub fn update(args: Update, root_path: PathBuf) -> Result<()> {
-    let cmanager = create_cgroup_manager(root_path, &args.container_id)?;
+    let mut container = load_container(root_path, &args.container_id)?;
 
     let linux_res: LinuxResources;
     if let Some(resources_path) = args.resources {
@@ -46,17 +44,9 @@ pub fn update(args: Update, root_path: PathBuf) -> Result<()> {
 
     Validator::validate_resources(&linux_res)?;
 
-    // runc skips the device rules on update (SkipDevices): an update must not replace
-    // them, since something else may have added rules after the container started,
-    // like a GPU plugin. Updating them is a separate future feature.
-    cmanager.apply(&ControllerOpt {
-        resources: &linux_res,
-        disable_oom_killer: false,
-        oom_score_adj: None,
-        freezer_state: None,
-        skip_devices: true,
-    })?;
-    Ok(())
+    container
+        .update(&linux_res)
+        .with_context(|| format!("failed to update container {}", args.container_id))
 }
 
 // An empty value means the flag was not given, as in runc.
