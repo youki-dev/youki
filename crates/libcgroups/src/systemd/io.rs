@@ -24,38 +24,50 @@ pub enum SystemdIoError {
 
 /// Converts a weight in the BFQ scale ([1, 1000], e.g. a `resources.blockIO.weight` or a
 /// plain `io.bfq.weight` value) to the `IOWeight` property such that systemd writes the
-/// given weight to `io.bfq.weight`.
+/// given weight to `io.bfq.weight` on the systemd version in use.
 ///
-/// systemd scales `IOWeight` for BFQ in `BFQ_WEIGHT()` (src/basic/cgroup-util.h): identity
+/// `IOWeight` exists since systemd 230; 243 is where systemd started deriving `io.bfq.weight`
+/// from it: 243 to 247 write it as is, and 248+ scale through `BFQ_WEIGHT()`
+/// (https://github.com/systemd/systemd/blob/v255/src/basic/cgroup-util.h#L139): identity
 /// up to the default of 100, then `100 + (io_weight - 100) * 900 / 9900`, which is exactly
-/// `100 + (io_weight - 100) / 11`. Sending the pre-image `100 + (weight - 100) * 11` above
-/// 100 therefore makes the scaled value equal the requested weight for every integer weight
-/// in [1, 1000] (the multiplication and division are exact, so no rounding is involved).
+/// `100 + (io_weight - 100) / 11`. systemd backported `BFQ_WEIGHT()` to the stable 248 and
+/// 249 branches (248.10+ / 249.8+), and distributions ship those, so 248+ use the 250
+/// formula.
 ///
-/// This pre-image is exact from systemd 250. Older releases derive `io.bfq.weight` from
-/// `IOWeight` differently: 243 to 247 write it as is (the kernel rejects values above 1000),
-/// and 248 and 249 write `(io_weight + 9) / 10`, so the mapping is not meaningful below 250.
+/// The inverse below keeps the requested weight exact in each range: the weight itself on
+/// 243 to 247, and `100 + (weight - 100) * 11` above 100 from 248 on (the multiplication and
+/// division are exact, so no rounding is involved). Before systemd 243 `io.bfq.weight` is not
+/// derived from `IOWeight` and `None` is returned.
+///
+/// A few point releases still write `(io_weight + 9) / 10` instead: 248.0 to 248.9, 249.0 to
+/// 249.7, and 246.11 and 247.4 onwards within 246 and 247. Most weights are off on them (100
+/// gives 10; 500 gives 450 on 248/249 and 50 on 246/247). Getting those right needs the point
+/// release, which `systemd_version()` drops; they are out of scope here.
 ///
 /// The property is also what keeps the weight after systemd applies the unit again: a value
 /// written to cgroupfs only is reset to the `IOWeight` systemd holds, or to the default when
 /// the unit has no `IOWeight`.
-pub fn bfq_weight_to_io_weight(weight: u16) -> u64 {
-    if weight <= 100 {
-        u64::from(weight)
-    } else {
-        100 + (u64::from(weight) - 100) * 11
+pub fn bfq_weight_to_io_weight(weight: u16, systemd_version: u32) -> Option<u64> {
+    match systemd_version {
+        248.. => Some(if weight <= 100 {
+            u64::from(weight)
+        } else {
+            100 + (u64::from(weight) - 100) * 11
+        }),
+        243..=247 => Some(u64::from(weight)),
+        _ => None,
     }
 }
 impl Controller for Io {
     type Error = SystemdIoError;
     fn apply(
         options: &crate::common::ControllerOpt,
-        _: u32,
+        systemd_version: u32,
         properties: &mut HashMap<&str, super::dbus_native::serialize::Variant>,
     ) -> Result<(), Self::Error> {
         if let Some(blkio) = options.resources.block_io() {
             tracing::debug!("applying blkio resource restrictions");
-            Self::apply(blkio, properties)?;
+            Self::apply(blkio, systemd_version, properties)?;
         }
         Ok(())
     }
@@ -63,6 +75,7 @@ impl Controller for Io {
 impl Io {
     fn apply(
         blkio: &LinuxBlockIo,
+        systemd_version: u32,
         properties: &mut HashMap<&str, Variant>,
     ) -> Result<(), SystemdIoError> {
         if let Some(weight) = blkio.weight() {
@@ -75,7 +88,14 @@ impl Io {
                 // systemd is the single writer of the io controller's weight files and derives
                 // both io.bfq.weight (where the kernel has it) and io.weight from IOWeight, so
                 // the two files always stay consistent with each other.
-                properties.insert(IO_WEIGHT, Variant::U64(bfq_weight_to_io_weight(weight)));
+                match bfq_weight_to_io_weight(weight, systemd_version) {
+                    Some(io_weight) => {
+                        properties.insert(IO_WEIGHT, Variant::U64(io_weight));
+                    }
+                    None => tracing::debug!(
+                        "systemd {systemd_version} predates {IO_WEIGHT}; the weight is not applied"
+                    ),
+                }
             }
         }
 
@@ -200,7 +220,7 @@ mod tests {
             .build()
             .unwrap();
         let mut props: HashMap<&str, Variant> = HashMap::new();
-        Io::apply(&blkio, &mut props).expect("apply blkio to props");
+        Io::apply(&blkio, 250, &mut props).expect("apply blkio to props");
 
         assert_eq!(
             props.get(IO_READ_BANDWIDTH_MAX),
@@ -251,7 +271,7 @@ mod tests {
             .unwrap();
 
         let mut props: HashMap<&str, Variant> = HashMap::new();
-        Io::apply(&blkio, &mut props).expect("apply blkio with zero rate");
+        Io::apply(&blkio, 250, &mut props).expect("apply blkio with zero rate");
         assert_eq!(props.len(), 1);
         assert!(props.contains_key(IO_READ_BANDWIDTH_MAX));
         let dbus_struct = props.get(IO_READ_BANDWIDTH_MAX).unwrap();
@@ -268,7 +288,7 @@ mod tests {
             .expect("build blkio spec");
         let mut props: HashMap<&str, Variant> = HashMap::new();
 
-        Io::apply(&blkio, &mut props).expect("apply blkio to props");
+        Io::apply(&blkio, 250, &mut props).expect("apply blkio to props");
 
         assert_eq!(props.get(IO_WEIGHT), Some(&Variant::U64(4500)));
     }
@@ -281,7 +301,7 @@ mod tests {
             .expect("build blkio spec");
         let mut props: HashMap<&str, Variant> = HashMap::new();
 
-        Io::apply(&blkio, &mut props).expect("weight 0 must succeed as a no-op");
+        Io::apply(&blkio, 250, &mut props).expect("weight 0 must succeed as a no-op");
 
         assert!(props.is_empty());
     }
@@ -295,7 +315,7 @@ mod tests {
                 .expect("build blkio spec");
             let mut props: HashMap<&str, Variant> = HashMap::new();
 
-            let err = Io::apply(&blkio, &mut props).expect_err("weight must be rejected");
+            let err = Io::apply(&blkio, 250, &mut props).expect_err("weight must be rejected");
 
             assert!(
                 matches!(err, SystemdIoError::InvalidWeight(v) if v == weight),
@@ -303,6 +323,37 @@ mod tests {
             );
             assert!(props.is_empty(), "weight {weight}");
         }
+    }
+
+    #[test]
+    fn bfq_weight_inverse_matches_each_systemd_range() {
+        for (version, weight, expected) in [
+            (250, 100, Some(100)),
+            (250, 101, Some(111)),
+            (250, 1000, Some(10000)),
+            (248, 100, Some(100)),
+            (249, 1000, Some(10000)),
+            (243, 1000, Some(1000)),
+            (247, 500, Some(500)),
+            (242, 500, None),
+        ] {
+            assert_eq!(
+                bfq_weight_to_io_weight(weight, version),
+                expected,
+                "weight {weight} on systemd {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_skips_the_weight_before_systemd_243() {
+        let blkio = LinuxBlockIoBuilder::default()
+            .weight(500u16)
+            .build()
+            .expect("build block io spec");
+        let mut props: HashMap<&str, Variant> = HashMap::new();
+        Io::apply(&blkio, 242, &mut props).expect("apply blkio to props");
+        assert!(!props.contains_key(IO_WEIGHT));
     }
 
     #[test]
@@ -317,7 +368,11 @@ mod tests {
             (750, 7250),
             (1000, 10000),
         ] {
-            assert_eq!(bfq_weight_to_io_weight(weight), expected, "weight {weight}");
+            assert_eq!(
+                bfq_weight_to_io_weight(weight, 250).expect("250 has a pre-image"),
+                expected,
+                "weight {weight}"
+            );
         }
     }
 
@@ -333,7 +388,7 @@ mod tests {
         }
 
         for weight in 1..=1000u16 {
-            let io_weight = bfq_weight_to_io_weight(weight);
+            let io_weight = bfq_weight_to_io_weight(weight, 250).expect("250 has a pre-image");
             assert!(
                 (1..=10000).contains(&io_weight),
                 "weight {weight}: IOWeight {io_weight} is out of systemd's range"

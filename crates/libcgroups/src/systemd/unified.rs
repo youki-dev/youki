@@ -244,10 +244,16 @@ impl Unified {
                     // pre-image here and are left to the cgroupfs write below, as before.
                     match value.trim().parse::<u16>() {
                         Ok(weight) if (1..=1000).contains(&weight) => {
-                            properties.insert(
-                                io::IO_WEIGHT,
-                                Variant::U64(io::bfq_weight_to_io_weight(weight)),
-                            );
+                            match io::bfq_weight_to_io_weight(weight, systemd_version) {
+                                Some(io_weight) => {
+                                    properties.insert(io::IO_WEIGHT, Variant::U64(io_weight));
+                                }
+                                None => tracing::debug!(
+                                    "systemd {systemd_version} predates {}; leaving \
+                                     io.bfq.weight to the cgroupfs write",
+                                    io::IO_WEIGHT
+                                ),
+                            }
                         }
                         _ => tracing::debug!(
                             "io.bfq.weight value {value:?} is not a plain weight in [1, 1000], \
@@ -255,14 +261,6 @@ impl Unified {
                         ),
                     }
                 }
-                // Deliberately left on the cgroupfs path: a unified key applies verbatim to
-                // the file it names, while mapping it to IOWeight would also make systemd
-                // derive io.bfq.weight from the value. The value does not survive a later
-                // systemd cgroup apply, same as any other key with no property.
-                "io.weight" => tracing::debug!(
-                    "io.weight has no systemd property, only writing it to cgroupfs"
-                ),
-
                 // sent as OOMPolicy when the unit was created, systemd refuses it here
                 MEMORY_OOM_GROUP => {}
 
@@ -718,27 +716,30 @@ mod tests {
 
     #[test]
     fn test_io_bfq_weight_maps_to_io_weight() -> Result<()> {
-        // the value is a BFQ weight, so it is sent as the pre-image of systemd's scaling
-        for (value, expected) in [
-            ("1", 1u64),
-            ("100", 100),
-            ("101", 111),
-            ("500", 4500),
-            ("1000", 10000),
+        // the value is a BFQ weight, so it is sent as the version-specific pre-image of
+        // systemd's scaling
+        for (version, value, expected) in [
+            (250u32, "1", 1u64),
+            (250, "100", 100),
+            (250, "101", 111),
+            (250, "500", 4500),
+            (250, "1000", 10000),
+            (248, "500", 4500),
+            (245, "500", 500),
         ] {
             // arrange
             let unified = unified_map(&[("io.bfq.weight", value)]);
             let mut actual: HashMap<&str, Variant> = HashMap::new();
 
             // act
-            Unified::apply(&unified, 245, &mut actual).context("apply unified")?;
+            Unified::apply(&unified, version, &mut actual).context("apply unified")?;
 
             // assert
             let io_weight = &actual[io::IO_WEIGHT];
             assert_eq!(
                 recast!(io_weight, Variant)?,
                 Variant::U64(expected),
-                "{value}"
+                "{value} on systemd {version}"
             );
         }
 
