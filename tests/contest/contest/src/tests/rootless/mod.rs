@@ -51,7 +51,7 @@ fn missing_prerequisite() -> Option<&'static str> {
     if !is_cgroup_v2() {
         return Some("needs cgroup v2");
     }
-    if !Path::new("/run/systemd/system").is_dir() {
+    if !libcgroups::systemd::booted() {
         return Some("systemd is not running");
     }
     let has_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()

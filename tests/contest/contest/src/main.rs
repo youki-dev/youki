@@ -72,12 +72,12 @@ fn main() -> Result<()> {
     tm.add_registered_test_groups();
     ////////// ANCHOR_END: register_test_groups
 
-    tm.add_cleanup(Box::new(cgroups::cleanup_v2));
-
     match opts.command {
         SubCommand::Run(args) => {
             if args.rootless {
                 tm.set_rootless();
+            } else {
+                tm.add_cleanup(Box::new(cgroups::cleanup_v2));
             }
             run(args, &tm).context("run tests")?;
         }
