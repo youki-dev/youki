@@ -139,6 +139,11 @@ pub struct State {
     /// create this group and MUST remove it when the container is deleted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intel_rdt_monitoring_dir: Option<PathBuf>,
+    /// Start time of the init process, in clock ticks after boot (field 22 of
+    /// `/proc/<pid>/stat`), as runc records it. It tells init apart from a
+    /// later process that reuses its pid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init_process_start: Option<u64>,
 }
 
 impl State {
@@ -163,6 +168,7 @@ impl State {
             clean_up_intel_rdt_subdirectory: None,
             intel_rdt_dir: None,
             intel_rdt_monitoring_dir: None,
+            init_process_start: None,
         }
     }
 

@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use oci_spec::runtime::{Hook, HookBuilder, HooksBuilder, ProcessBuilder, Spec, SpecBuilder};
-use test_framework::{ConditionalTest, Test, TestGroup, TestResult};
+use test_framework::{ConditionalTest, TestGroup, TestResult};
 
 use super::invoke::{delete_hook_output_file, get_hook_output_path, write_log_hook};
 use crate::utils::test_utils::{delete_container_with_force, run_container_detached};
 use crate::utils::{
     CreateOptions, LifecycleStatus, WaitTarget, create_container, delete_container, generate_uuid,
-    is_runtime_runc, prepare_bundle, set_config, start_container, wait_for_state,
+    is_runtime_runc, is_runtime_youki, prepare_bundle, set_config, start_container, wait_for_state,
 };
 
 const STATE_WAIT_TIMEOUT_SECS: u64 = 5;
@@ -62,7 +62,7 @@ fn timing_out_log_hook(content: &str, host_output_file_path: &str) -> Hook {
         .args(vec![
             "sh".to_string(),
             "-c".to_string(),
-            format!("echo '{content}' >> {host_output_file_path}; exec /bin/sleep 30"),
+            format!("echo '{content}' >> {host_output_file_path}; while :; do :; done"),
         ])
         .timeout(2)
         .build()
@@ -187,6 +187,7 @@ fn poststart_failure_test(failure: HookFailure) -> TestResult {
         bundle.path(),
         WaitTarget::Status(LifecycleStatus::Created),
     ) {
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!("container did not reach created: {e}"));
     }
 
@@ -213,6 +214,7 @@ fn poststart_failure_test(failure: HookFailure) -> TestResult {
     // Step 12 and 13: delete destroys it and runs the poststop hooks.
     delete_container(&id, &bundle).unwrap().wait().unwrap();
     if let Err(e) = wait_for_target(&id, bundle.path(), WaitTarget::Deleted) {
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!("container was not deleted: {e}"));
     }
     let log = fs::read_to_string(&host_output_file).expect("cannot read output file");
@@ -237,7 +239,7 @@ fn run_poststart_failure_test(failure: HookFailure) -> TestResult {
     let (spec, logged) = poststart_failure_spec(host_output_file_str, failure);
     set_config(&bundle, &spec).unwrap();
 
-    let run = run_container_detached(&id, &bundle)
+    let run = run_container_detached(&id, &bundle, false)
         .unwrap()
         .wait()
         .unwrap();
@@ -259,6 +261,54 @@ fn run_poststart_failure_test(failure: HookFailure) -> TestResult {
     if log != expected {
         return TestResult::Failed(anyhow!(
             "unexpected hook log after a failed run.\ngot:\n{log}\nexpected:\n{expected}"
+        ));
+    }
+    TestResult::Passed
+}
+
+/// `youki run --keep` keeps the container after a poststart hook failure.
+/// The container is stopped, and a later `delete` runs the poststop hooks.
+fn run_keep_poststart_failure_test() -> TestResult {
+    let id = generate_uuid().to_string();
+    let bundle = prepare_bundle().unwrap();
+    let host_output_file = get_hook_output_path(&bundle);
+    let host_output_file_str = host_output_file.to_str().unwrap();
+    let (spec, logged) = poststart_failure_spec(host_output_file_str, HookFailure::Exit);
+    set_config(&bundle, &spec).unwrap();
+
+    let run = run_container_detached(&id, &bundle, true)
+        .unwrap()
+        .wait()
+        .unwrap();
+    if run.success() {
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        return TestResult::Failed(anyhow!(
+            "run must fail when a poststart hook fails, but it exited successfully"
+        ));
+    }
+
+    if let Err(e) = wait_for_target(
+        &id,
+        bundle.path(),
+        WaitTarget::Status(LifecycleStatus::Stopped),
+    ) {
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        return TestResult::Failed(anyhow!(
+            "run --keep must leave a stopped container after a poststart hook failure: {e}"
+        ));
+    }
+
+    delete_container(&id, &bundle).unwrap().wait().unwrap();
+    if let Err(e) = wait_for_target(&id, bundle.path(), WaitTarget::Deleted) {
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        return TestResult::Failed(anyhow!("container was not deleted: {e}"));
+    }
+    let log = fs::read_to_string(&host_output_file).expect("cannot read output file");
+    delete_hook_output_file(&host_output_file).unwrap();
+    let expected = format!("{logged}\npost-stop called\n");
+    if log != expected {
+        return TestResult::Failed(anyhow!(
+            "unexpected hook log after a failed run --keep.\ngot:\n{log}\nexpected:\n{expected}"
         ));
     }
     TestResult::Passed
@@ -289,11 +339,13 @@ fn create_failure_test(stage: CreateStage, failure: HookFailure) -> TestResult {
     delete_hook_output_file(&host_output_file).unwrap();
     let expected = format!("{logged}\npost-stop status=stopped\n");
     if log != expected {
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!(
             "unexpected hook log after a failed create.\ngot:\n{log}\nexpected:\n{expected}"
         ));
     }
     if let Err(e) = wait_for_target(&id, bundle.path(), WaitTarget::Deleted) {
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!(
             "container must not exist after a failed create: {e}"
         ));
@@ -327,22 +379,34 @@ pub fn get_hook_failure_tests() -> TestGroup {
             Box::new(|| !is_runtime_runc()),
             Box::new(|| run_poststart_failure_test(HookFailure::Timeout)),
         )),
+        Box::new(ConditionalTest::new(
+            "run_keep_poststart_failure_keeps_container",
+            Box::new(|| !is_runtime_runc()),
+            Box::new(run_keep_poststart_failure_test),
+        )),
     ]);
+    // The create cases check the state that youki gives the poststop hooks
+    // after a failed create (`status=stopped`). They therefore run under
+    // youki only.
     tg.add(vec![
-        Box::new(Test::new(
+        Box::new(ConditionalTest::new(
             "create_runtime_failure_runs_poststop",
+            Box::new(is_runtime_youki),
             Box::new(|| create_failure_test(CreateStage::CreateRuntime, HookFailure::Exit)),
         )),
-        Box::new(Test::new(
+        Box::new(ConditionalTest::new(
             "create_runtime_timeout_runs_poststop",
+            Box::new(is_runtime_youki),
             Box::new(|| create_failure_test(CreateStage::CreateRuntime, HookFailure::Timeout)),
         )),
-        Box::new(Test::new(
+        Box::new(ConditionalTest::new(
             "create_container_failure_runs_poststop",
+            Box::new(is_runtime_youki),
             Box::new(|| create_failure_test(CreateStage::CreateContainer, HookFailure::Exit)),
         )),
-        Box::new(Test::new(
+        Box::new(ConditionalTest::new(
             "create_container_timeout_runs_poststop",
+            Box::new(is_runtime_youki),
             Box::new(|| create_failure_test(CreateStage::CreateContainer, HookFailure::Timeout)),
         )),
     ]);

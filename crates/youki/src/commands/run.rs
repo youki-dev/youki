@@ -26,9 +26,12 @@ pub fn run(args: Run, root_path: PathBuf, systemd_cgroup: bool) -> Result<i32> {
 
     if let Err(err) = container.start() {
         // A failed start (for example a failing poststart hook) must not leave
-        // the container behind: destroy it and run its poststop hooks, then
-        // report the start error.
-        if let Err(delete_err) = container.delete(true) {
+        // the container behind. Destroy it and run its poststop hooks, then
+        // report the start error. With `--keep` the container is kept, as it
+        // is after a successful run.
+        if !args.keep
+            && let Err(delete_err) = container.delete(true)
+        {
             tracing::error!(
                 id = args.container_id,
                 ?delete_err,
