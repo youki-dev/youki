@@ -63,10 +63,10 @@ fn main() -> Result<()> {
         eprintln!("logger could not be initialized: {e:?}");
     }
 
-    ////////// ANCHOR: register_test_groups
+    // #region register_test_groups
     let mut tm = TestManager::new();
     tm.add_registered_test_groups();
-    ////////// ANCHOR_END: register_test_groups
+    // #endregion register_test_groups
 
     tm.add_cleanup(Box::new(cgroups::cleanup_v2));
 

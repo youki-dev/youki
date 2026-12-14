@@ -15,7 +15,7 @@ use oci_spec::runtime::{Hook, HookBuilder, HooksBuilder, ProcessBuilder, Spec, S
 use test_framework::{ConditionalTest, Test, TestGroup, TestResult};
 
 use super::invoke::{delete_hook_output_file, get_hook_output_path, write_log_hook};
-use crate::utils::test_utils::{delete_container_force, run_container_detached};
+use crate::utils::test_utils::{delete_container_with_force, run_container_detached};
 use crate::utils::{
     CreateOptions, LifecycleStatus, WaitTarget, create_container, delete_container, generate_uuid,
     is_runtime_runc, prepare_bundle, set_config, start_container, wait_for_state,
@@ -192,7 +192,7 @@ fn poststart_failure_test(failure: HookFailure) -> TestResult {
 
     let start = start_container(&id, &bundle).unwrap().wait().unwrap();
     if start.success() {
-        let _ = delete_container_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!(
             "start must fail when a poststart hook fails, but it exited successfully"
         ));
@@ -204,7 +204,7 @@ fn poststart_failure_test(failure: HookFailure) -> TestResult {
         bundle.path(),
         WaitTarget::Status(LifecycleStatus::Stopped),
     ) {
-        let _ = delete_container_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!(
             "container must be stopped after a poststart hook failure: {e}"
         ));
@@ -242,7 +242,7 @@ fn run_poststart_failure_test(failure: HookFailure) -> TestResult {
         .wait()
         .unwrap();
     if run.success() {
-        let _ = delete_container_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!(
             "run must fail when a poststart hook fails, but it exited successfully"
         ));
@@ -250,7 +250,7 @@ fn run_poststart_failure_test(failure: HookFailure) -> TestResult {
 
     // Steps 9, 12 and 13, all inside `run`: no container is left to delete.
     if let Err(e) = wait_for_target(&id, bundle.path(), WaitTarget::Deleted) {
-        let _ = delete_container_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!("container must not exist after a failed run: {e}"));
     }
     let log = fs::read_to_string(&host_output_file).expect("cannot read output file");
@@ -277,7 +277,7 @@ fn create_failure_test(stage: CreateStage, failure: HookFailure) -> TestResult {
         .wait()
         .unwrap();
     if create.success() {
-        let _ = delete_container_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
+        let _ = delete_container_with_force(&id, &bundle).and_then(|mut c| Ok(c.wait()?));
         return TestResult::Failed(anyhow!(
             "create must fail when its hook fails ({logged}), but it exited successfully"
         ));

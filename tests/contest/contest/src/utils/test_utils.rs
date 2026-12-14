@@ -156,14 +156,13 @@ pub fn delete_container<P: AsRef<Path>>(id: &str, dir: P) -> Result<Child> {
     Ok(res)
 }
 
-/// `delete --force`: for cleanup paths where the container may still be running.
-pub fn delete_container_force<P: AsRef<Path>>(id: &str, dir: P) -> Result<Child> {
+pub fn delete_container_with_force<P: AsRef<Path>>(id: &str, dir: P) -> Result<Child> {
     let res = runtime_command(dir)
         .arg("delete")
         .arg("--force")
         .arg(id)
         .spawn()
-        .context("could not force delete container")?;
+        .context("could not delete container")?;
     Ok(res)
 }
 

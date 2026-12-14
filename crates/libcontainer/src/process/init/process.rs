@@ -681,10 +681,14 @@ fn reopen_dev_null() -> Result<()> {
     // At this point we should be inside of the container and now
     // we can re-open /dev/null if it is in use to the /dev/null
     // in the container.
-    let dev_null = fs::File::open("/dev/null").map_err(|err| {
-        tracing::error!(?err, "failed to open /dev/null inside the container");
-        InitProcessError::ReopenDevNull(err)
-    })?;
+    let dev_null = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|err| {
+            tracing::error!(?err, "failed to open /dev/null inside the container");
+            InitProcessError::ReopenDevNull(err)
+        })?;
     let dev_null_fstat_info = nix::sys::stat::fstat(&dev_null).map_err(|err| {
         tracing::error!(?err, "failed to fstat /dev/null inside the container");
         InitProcessError::NixOther(err)
@@ -1105,6 +1109,23 @@ mod tests {
     use super::*;
     use crate::syscall::syscall::create_syscall;
     use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
+
+    #[test]
+    fn test_reopen_dev_null_keeps_stdout_writable() -> Result<()> {
+        crate::test_utils::test_in_child_process(|| {
+            let host_null = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap();
+            nix::unistd::dup2_stdout(&host_null).unwrap();
+            reopen_dev_null().unwrap();
+            nix::unistd::write(std::io::stdout(), b"x").map_err(|err| {
+                crate::test_utils::TestCallbackError::Custom(format!("write to stdout: {err}"))
+            })?;
+            Ok(())
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn test_readonly_path() -> Result<()> {

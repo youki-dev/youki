@@ -4,9 +4,10 @@
 mod commands;
 mod observability;
 mod rootpath;
+mod selfexec;
 mod workload;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use libcontainer::syscall::syscall::create_syscall;
 use liboci_cli::{CommonCmd, GlobalOpts, StandardCmd};
@@ -67,13 +68,13 @@ fn main() -> Result<()> {
     // binary and infect it with malicious code. This vulnerability was first discovered
     // in runc and was assigned as CVE-2019-5736, but it also affects youki.
     //
-    // The fix is to copy /proc/self/exe in an anonymous file descriptor (created via memfd_create),
-    // seal it and re-execute it. Because the final step is re-execution, this needs to be done at
-    // the beginning of this process.
+    // The fix is to re-execute youki from a view of the binary that cannot be written to.
+    // Because the final step is re-execution, this needs to be done at the beginning of this
+    // process.
     //
     // Ref: https://github.com/opencontainers/runc/commit/0a8e4117e7f715d5fbeef398405813ce8e88558b
     // Ref: https://github.com/lxc/lxc/commit/6400238d08cdf1ca20d49bafb85f4e224348bf9d
-    pentacle::ensure_sealed().context("failed to seal /proc/self/exe")?;
+    selfexec::ensure_protected()?;
 
     let opts = Opts::parse();
     if opts.version {
@@ -95,6 +96,7 @@ fn main() -> Result<()> {
         std::env::args_os()
     );
 
+    let log_to_file = opts.global.log.is_some();
     let root_path = rootpath::determine(opts.global.root, &*syscall)?;
     let systemd_cgroup = opts.global.systemd_cgroup;
 
@@ -116,7 +118,7 @@ fn main() -> Result<()> {
             CommonCmd::Exec(exec) => match commands::exec::exec(exec, root_path) {
                 Ok(exit_code) => std::process::exit(exit_code),
                 Err(e) => {
-                    tracing::error!("error in executing command: {:?}", e);
+                    report_error(&e, log_to_file);
                     std::process::exit(-1);
                 }
             },
@@ -128,7 +130,7 @@ fn main() -> Result<()> {
             CommonCmd::Run(run) => match commands::run::run(run, root_path, systemd_cgroup) {
                 Ok(exit_code) => std::process::exit(exit_code),
                 Err(e) => {
-                    tracing::error!("error in executing command: {:?}", e);
+                    report_error(&e, log_to_file);
                     std::process::exit(-1);
                 }
             },
@@ -149,4 +151,13 @@ fn main() -> Result<()> {
         tracing::error!("error in executing command: {:?}", e);
     }
     cmd_result
+}
+
+/// Logs the error, and also prints it to stderr when the log goes to a file
+/// (`--log`), as runc and crun do. Without `--log` the log is already stderr.
+fn report_error(e: &anyhow::Error, log_to_file: bool) {
+    tracing::error!("error in executing command: {:?}", e);
+    if log_to_file {
+        eprintln!("Error: {e:?}");
+    }
 }
