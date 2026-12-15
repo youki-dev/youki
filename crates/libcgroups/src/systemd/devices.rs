@@ -48,8 +48,30 @@ impl Access {
         }
     }
 
+    fn from_str(access: &str) -> Self {
+        let mut parsed = Self::default();
+        parsed.add(access);
+        parsed
+    }
+
     fn intersects(&self, other: &Self) -> bool {
         (self.read && other.read) || (self.write && other.write) || (self.mknod && other.mknod)
+    }
+
+    fn covers(&self, required: &Self) -> bool {
+        (!required.read || self.read)
+            && (!required.write || self.write)
+            && (!required.mknod || self.mknod)
+    }
+
+    fn non_empty_submasks(self) -> impl Iterator<Item = Self> {
+        (1_u8..=7)
+            .map(|bits| Self {
+                read: bits & 1 != 0,
+                write: bits & 2 != 0,
+                mknod: bits & 4 != 0,
+            })
+            .filter(move |mask| self.covers(mask))
     }
 
     fn subtract(&mut self, other: &Self) {
@@ -67,6 +89,18 @@ struct RuleKey {
     minor: i64,
     /// `'c'` or `'b'`; systemd keeps char and block devices in separate lists.
     typ: char,
+}
+
+impl RuleKey {
+    fn is_wildcard(&self) -> bool {
+        self.major == WILDCARD || self.minor == WILDCARD
+    }
+
+    fn matches(&self, target: Self) -> bool {
+        self.typ == target.typ
+            && (self.major == WILDCARD || self.major == target.major)
+            && (self.minor == WILDCARD || self.minor == target.minor)
+    }
 }
 
 const WILDCARD: i64 = -1;
@@ -269,6 +303,7 @@ fn find_device_group(
 fn fold_rules(rules: &[LinuxDeviceCgroup]) -> Option<Vec<LinuxDeviceCgroup>> {
     // BTreeMap so the folded list comes out in a stable order.
     let mut allowed: BTreeMap<RuleKey, Access> = BTreeMap::new();
+    let mut parsed: Vec<(RuleKey, Access, bool)> = Vec::with_capacity(rules.len());
 
     for rule in rules {
         let typ = rule.typ().unwrap_or_default();
@@ -288,8 +323,15 @@ fn fold_rules(rules: &[LinuxDeviceCgroup]) -> Option<Vec<LinuxDeviceCgroup>> {
             minor: rule.minor().filter(|minor| *minor >= 0).unwrap_or(WILDCARD),
             typ,
         };
+        let rule_access = Access::from_str(access);
+        parsed.push((key, rule_access, rule.allow()));
 
         if rule.allow() {
+            // systemd DeviceAllow cannot express '*:{minor}', and the builder
+            // below drops it; fall back rather than granting less than eBPF.
+            if key.major == WILDCARD && key.minor != WILDCARD {
+                return None;
+            }
             allowed.entry(key).or_default().add(access);
             continue;
         }
@@ -297,15 +339,13 @@ fn fold_rules(rules: &[LinuxDeviceCgroup]) -> Option<Vec<LinuxDeviceCgroup>> {
         // A deny that names a wildcard cannot be folded: an allow list has no way to say
         // "these devices except the ones this wildcard covers". Staying conservative here
         // also keeps every device the wildcard would have removed denied.
-        if key.major == WILDCARD || key.minor == WILDCARD {
+        if key.is_wildcard() {
             return None;
         }
 
         // A deny has to be expressible by taking access away from an allow that already
         // covers the device. Anything a wildcard also covers would need a hole punched in
         // it, which systemd cannot describe.
-        let mut denied = Access::default();
-        denied.add(access);
         for wildcard in [
             RuleKey {
                 major: WILDCARD,
@@ -325,17 +365,27 @@ fn fold_rules(rules: &[LinuxDeviceCgroup]) -> Option<Vec<LinuxDeviceCgroup>> {
         ] {
             if allowed
                 .get(&wildcard)
-                .is_some_and(|access| access.intersects(&denied))
+                .is_some_and(|access| access.intersects(&rule_access))
             {
                 return None;
             }
         }
 
         if let Some(access) = allowed.get_mut(&key) {
-            access.subtract(&denied);
+            access.subtract(&rule_access);
             if access.is_empty() {
                 allowed.remove(&key);
             }
+        }
+    }
+
+    // Merging separate allow rules (e.g. 'r' + 'w' -> 'rw') can grant a combined
+    // request mask that none of the individual allows cover, letting an earlier
+    // deny match in eBPF reverse-order evaluation. Fall back if any merged entry
+    // exposes a combined submask that hits an explicit deny.
+    for (&granted_key, &granted_access) in &allowed {
+        if grants_denied_submask(&parsed, granted_key, granted_access) {
+            return None;
         }
     }
 
@@ -358,6 +408,40 @@ fn fold_rules(rules: &[LinuxDeviceCgroup]) -> Option<Vec<LinuxDeviceCgroup>> {
             })
             .collect(),
     )
+}
+
+/// Returns `true` if `granted_access` includes any non-empty request mask that reaches an
+/// explicit deny when evaluated against `parsed` in eBPF reverse order.
+fn grants_denied_submask(
+    parsed: &[(RuleKey, Access, bool)],
+    granted_key: RuleKey,
+    granted_access: Access,
+) -> bool {
+    let concrete_keys: Vec<RuleKey> = if granted_key.is_wildcard() {
+        parsed
+            .iter()
+            .filter_map(|&(rule_key, _, allow)| {
+                (!allow && granted_key.matches(rule_key)).then_some(rule_key)
+            })
+            .collect()
+    } else {
+        vec![granted_key]
+    };
+
+    for target in concrete_keys {
+        for submask in granted_access.non_empty_submasks() {
+            for &(rule_key, rule_access, allow) in parsed.iter().rev() {
+                if rule_key.matches(target) && rule_access.covers(&submask) {
+                    if !allow {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Find the device-group name for `(type, major)` in the contents of `/proc/devices`, as
@@ -968,8 +1052,9 @@ Block devices:
 
     #[test]
     fn test_wildcard_minor_deny_still_falls_back() {
-        // "deny char 10:*" has to take access away from every device of major 10, including
-        // the ones the defaults allow, which an allow list cannot express.
+        // Default rules are appended after the spec's rules and still win (e.g.
+        // /dev/net/tun remains allowed by eBPF here while 10:229 loses rw).
+        // Falling back to deny-all stays the conservative, safe choice.
         let allow_ten = LinuxDeviceCgroupBuilder::default()
             .typ(LinuxDeviceType::C)
             .major(10_i64)
@@ -991,6 +1076,138 @@ Block devices:
         assert!(
             get_allow(&props).is_empty(),
             "a wildcard-minor deny has no allow-list form, got {:?}",
+            get_allow(&props)
+        );
+    }
+
+    #[test]
+    fn test_wildcard_major_fixed_minor_allow_falls_back() {
+        // An allow with wildcard major and fixed minor cannot be written into
+        // DeviceAllow without losing allowed devices relative to the eBPF filter.
+        let deny_all = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::A)
+            .allow(false)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let allow_wildcard_major = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .minor(232)
+            .allow(true)
+            .access("rw")
+            .build()
+            .unwrap();
+        let allow_tun = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_tun_write = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(false)
+            .access("w")
+            .build()
+            .unwrap();
+        let props = apply(
+            &resources(vec![
+                deny_all,
+                allow_wildcard_major,
+                allow_tun,
+                deny_tun_write,
+            ]),
+            245,
+        );
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert!(
+            get_allow(&props).is_empty(),
+            "wildcard-major fixed-minor allow should fall back to deny-all, got {:?}",
+            get_allow(&props)
+        );
+    }
+
+    #[test]
+    fn test_deny_removing_all_access_omits_the_entry() {
+        let allow_tun = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_tun = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(false)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![allow_tun, deny_tun]), 245);
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        let allow = get_allow(&props);
+        assert!(
+            ["r", "w", "m", "rw", "rm", "wm", "rwm"]
+                .iter()
+                .all(|acc| !allow.contains(&entry("/dev/char/10:229", acc))),
+            "fully denied device entry should be omitted, got {allow:?}"
+        );
+        assert!(
+            allow.contains(&entry("/dev/char/1:3", "rwm")),
+            "default device entries should remain, got {allow:?}"
+        );
+    }
+
+    #[test]
+    fn test_split_allows_after_combined_deny_fall_back() {
+        // An O_RDWR request skips both later single-flag allows in eBPF and hits the earlier
+        // 'rw' deny, so merging them into 'rw' in DeviceAllow would grant more than eBPF.
+        let deny_all = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::A)
+            .allow(false)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_tun_rw = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(false)
+            .access("rw")
+            .build()
+            .unwrap();
+        let allow_tun_r = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("r")
+            .build()
+            .unwrap();
+        let allow_tun_w = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(229)
+            .allow(true)
+            .access("w")
+            .build()
+            .unwrap();
+        let props = apply(
+            &resources(vec![deny_all, deny_tun_rw, allow_tun_r, allow_tun_w]),
+            245,
+        );
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert!(
+            get_allow(&props).is_empty(),
+            "split allows over a combined deny should fall back to deny-all, got {:?}",
             get_allow(&props)
         );
     }
