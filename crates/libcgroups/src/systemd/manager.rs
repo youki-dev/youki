@@ -897,4 +897,26 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn test_systemd_manager_rejects_absolute_cgroup_path() {
+        for raw in ["/my/cgroup", "/foo:bar", "/foo:bar:baz"] {
+            let err = Manager::new(
+                DEFAULT_CGROUP_ROOT.into(),
+                raw.into(),
+                "test-container".to_string(),
+                true,
+                PROCESS_IN_CGROUP_TIMEOUT_DURATION,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    SystemdManagerError::CgroupsPath(CgroupsPathError::MalformedPath(ref p))
+                        if p == Path::new(raw)
+                ),
+                "expected MalformedPath error for {raw:?}, got {err:?}"
+            );
+        }
+    }
 }
