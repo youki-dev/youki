@@ -16,8 +16,8 @@ const UNITS: &[(&str, i64)] = &[
     ("h", 3_600_000_000_000),
 ];
 
-fn invalid(orig: &str) -> ParseError {
-    format!("invalid duration {orig:?}").into()
+fn invalid(input: &str) -> ParseError {
+    format!("invalid duration {input:?}").into()
 }
 
 /// Consumes the leading digits. Returns `None` if they overflow an `i64`.
@@ -56,37 +56,48 @@ fn leading_fraction(s: &str) -> (i64, f64, &str) {
     (x, scale, &s[end..])
 }
 
-/// Parses `[-+]?([0-9]*(\.[0-9]*)?unit)+` into nanoseconds, matching Go's
-/// `time.ParseDuration`, which is what runc uses for `--interval`.
-///
-/// Signed, and bounded by `i64` like Go's `time.Duration`, so that youki
-/// accepts and rejects exactly the values runc does.
-fn parse_duration_nanos(orig: &str) -> Result<i64, ParseError> {
-    let mut s = orig;
+/// Whether `c` can start the number of a duration component.
+fn is_number_start(c: char) -> bool {
+    c == '.' || c.is_ascii_digit()
+}
 
-    let mut neg = false;
-    if let Some(rest) = s.strip_prefix('-') {
-        neg = true;
-        s = rest;
-    } else if let Some(rest) = s.strip_prefix('+') {
-        s = rest;
+/// Nanoseconds in `value.fraction` of `unit`, where `fraction` is to be divided
+/// by `scale`. Returns `None` if the result overflows an `i64`.
+fn component_nanos(value: i64, fraction: i64, scale: f64, unit: i64) -> Option<i64> {
+    let nanos = value.checked_mul(unit)?;
+    if fraction == 0 {
+        return Some(nanos);
     }
+    // f64 keeps fractions of an hour nanosecond-accurate.
+    let scaled = (fraction as f64 * (unit as f64 / scale)) as i64;
+    nanos.checked_add(scaled)
+}
+
+/// Parses `[-+]?([0-9]*(\.[0-9]*)?unit)+` into nanoseconds, transliterated
+/// from Go's `time.ParseDuration` (what runc parses `--interval` with) so the
+/// accepted grammar and its edge cases match. Keep in sync with Go rather
+/// than restyling; the quirks are intentional.
+fn parse_duration_nanos(input: &str) -> Result<i64, ParseError> {
+    let (neg, mut s) = match input.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, input.strip_prefix('+').unwrap_or(input)),
+    };
 
     // A bare "0" is the only value allowed to omit its unit.
     if s == "0" {
         return Ok(0);
     }
     if s.is_empty() {
-        return Err(invalid(orig));
+        return Err(invalid(input));
     }
 
     let mut total: i64 = 0;
     while !s.is_empty() {
-        if !(s.starts_with('.') || s.starts_with(|c: char| c.is_ascii_digit())) {
-            return Err(invalid(orig));
+        if !s.starts_with(is_number_start) {
+            return Err(invalid(input));
         }
 
-        let (value, rest) = leading_int(s).ok_or_else(|| invalid(orig))?;
+        let (value, rest) = leading_int(s).ok_or_else(|| invalid(input))?;
         let has_int = rest.len() != s.len();
         s = rest;
 
@@ -101,16 +112,14 @@ fn parse_duration_nanos(orig: &str) -> Result<i64, ParseError> {
             s = remainder;
         }
         if !has_int && !has_fraction {
-            return Err(invalid(orig));
+            return Err(invalid(input));
         }
 
-        // Take the whole run up to the next digit, so "1sm" is an unknown unit
-        // rather than a missing number.
-        let unit_end = s
-            .find(|c: char| c == '.' || c.is_ascii_digit())
-            .unwrap_or(s.len());
+        // Take the whole run up to the next number, so "1sm" is an unknown
+        // unit rather than a missing number.
+        let unit_end = s.find(is_number_start).unwrap_or(s.len());
         if unit_end == 0 {
-            return Err(format!("missing unit in duration {orig:?}").into());
+            return Err(format!("missing unit in duration {input:?}").into());
         }
         let (name, rest) = s.split_at(unit_end);
         s = rest;
@@ -119,15 +128,10 @@ fn parse_duration_nanos(orig: &str) -> Result<i64, ParseError> {
             .iter()
             .find(|(unit, _)| *unit == name)
             .map(|(_, nanos)| *nanos)
-            .ok_or_else(|| format!("unknown unit {name:?} in duration {orig:?}"))?;
+            .ok_or_else(|| format!("unknown unit {name:?} in duration {input:?}"))?;
 
-        let mut nanos = value.checked_mul(unit).ok_or_else(|| invalid(orig))?;
-        if fraction > 0 {
-            // f64 keeps fractions of an hour nanosecond-accurate.
-            let scaled = (fraction as f64 * (unit as f64 / scale)) as i64;
-            nanos = nanos.checked_add(scaled).ok_or_else(|| invalid(orig))?;
-        }
-        total = total.checked_add(nanos).ok_or_else(|| invalid(orig))?;
+        let nanos = component_nanos(value, fraction, scale, unit).ok_or_else(|| invalid(input))?;
+        total = total.checked_add(nanos).ok_or_else(|| invalid(input))?;
     }
 
     Ok(if neg { -total } else { total })

@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::Duration;
 
-use libcgroups::common::CgroupManager;
+use libcgroups::common::{AnyCgroupManager, CgroupManager};
 
 use super::{Container, ContainerStatus};
 use crate::error::LibcontainerError;
@@ -28,9 +28,9 @@ impl Container {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn events(&mut self, interval: Duration, stats: bool) -> Result<(), LibcontainerError> {
-        if !stats && interval.is_zero() {
-            tracing::error!(id = ?self.id(), "stats collection interval must be greater than 0");
+    pub fn events(&mut self, interval: Duration, once: bool) -> Result<(), LibcontainerError> {
+        if interval.is_zero() {
+            tracing::error!(id = ?self.id(), "duration interval must be greater than 0");
             return Err(LibcontainerError::InvalidInput(
                 "duration interval must be greater than 0".into(),
             ));
@@ -48,26 +48,24 @@ impl Container {
                 systemd_cgroup: self.systemd(),
                 container_name: self.id().to_string(),
             })?;
-        match stats {
-            true => {
-                let stats = cgroup_manager.stats()?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&stats)
-                        .map_err(LibcontainerError::OtherSerialization)?
-                );
-            }
-            false => loop {
-                let stats = cgroup_manager.stats()?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&stats)
-                        .map_err(LibcontainerError::OtherSerialization)?
-                );
+        if once {
+            print_stats(&cgroup_manager)?;
+        } else {
+            loop {
+                print_stats(&cgroup_manager)?;
                 thread::sleep(interval);
-            },
+            }
         }
 
         Ok(())
     }
+}
+
+fn print_stats(cgroup_manager: &AnyCgroupManager) -> Result<(), LibcontainerError> {
+    let stats = cgroup_manager.stats()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&stats).map_err(LibcontainerError::OtherSerialization)?
+    );
+    Ok(())
 }
