@@ -138,8 +138,7 @@ where
             // Log file with text format
             let file = OpenOptions::new()
                 .create(true)
-                .write(true)
-                .truncate(false)
+                .append(true)
                 .open(path)
                 .with_context(|| "failed to open log file")?;
             subscriber
@@ -151,8 +150,7 @@ where
             // Log file with JSON format
             let file = OpenOptions::new()
                 .create(true)
-                .write(true)
-                .truncate(false)
+                .append(true)
                 .open(path)
                 .with_context(|| "failed to open log file")?;
             subscriber
@@ -369,6 +367,33 @@ mod tests {
             Ok(())
         })?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_logfile_appends_across_runs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for format in [LOG_FORMAT_TEXT, LOG_FORMAT_JSON] {
+            let path = dir.path().join(format);
+            for message in ["first run", "second run"] {
+                libcontainer::test_utils::test_in_child_process(|| {
+                    init(ObservabilityConfig {
+                        log_file: Some(path.clone()),
+                        log_format: Some(format.to_owned()),
+                        ..Default::default()
+                    })
+                    .map_err(|err| TestCallbackError::Other(err.into()))?;
+                    tracing::error!("{message}");
+                    Ok(())
+                })?;
+            }
+
+            let data = std::fs::read_to_string(path)?;
+            let lines: Vec<_> = data.lines().collect();
+            assert_eq!(lines.len(), 2, "{format}: {data}");
+            assert!(lines[0].contains("first run"));
+            assert!(lines[1].contains("second run"));
+        }
         Ok(())
     }
 
