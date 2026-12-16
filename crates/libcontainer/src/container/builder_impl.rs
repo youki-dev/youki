@@ -182,6 +182,7 @@ impl ContainerBuilderImpl {
             console_socket: self.console_socket.as_ref().map(|c| c.as_raw_fd()),
             notify_listener,
             preserve_fds: self.preserve_fds,
+            listen_fds: Self::parse_listen_fds_from_env(),
             container: self.container.to_owned(),
             user_ns_config: self.user_ns_config.to_owned(),
             cgroup_config,
@@ -270,5 +271,63 @@ impl ContainerBuilderImpl {
         }
 
         Ok(())
+    }
+
+    fn parse_listen_fds_from_env() -> i32 {
+        match std::env::var("LISTEN_FDS") {
+            Ok(listen_fds_str) => match listen_fds_str.parse::<i32>() {
+                Ok(v) if v > 0 => v,
+                Ok(_) => 0,
+                Err(error) => {
+                    tracing::warn!(
+                        "LISTEN_FDS entered is not a fd. Ignore the value. {:?}",
+                        error
+                    );
+                    0
+                }
+            },
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(std::env::VarError::NotUnicode(value)) => {
+                tracing::warn!(
+                    "LISTEN_FDS entered is malformed: {:?}. Ignore the value.",
+                    &value
+                );
+                0
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serial_test::serial;
+
+    use super::*;
+
+    #[test]
+    #[serial]
+    #[allow(clippy::disallowed_methods)]
+    fn test_parse_listen_fds_from_env() {
+        let prev = std::env::var_os("LISTEN_FDS");
+
+        unsafe { std::env::remove_var("LISTEN_FDS") };
+        assert_eq!(ContainerBuilderImpl::parse_listen_fds_from_env(), 0);
+
+        unsafe { std::env::set_var("LISTEN_FDS", "3") };
+        assert_eq!(ContainerBuilderImpl::parse_listen_fds_from_env(), 3);
+
+        unsafe { std::env::set_var("LISTEN_FDS", "0") };
+        assert_eq!(ContainerBuilderImpl::parse_listen_fds_from_env(), 0);
+
+        unsafe { std::env::set_var("LISTEN_FDS", "-2") };
+        assert_eq!(ContainerBuilderImpl::parse_listen_fds_from_env(), 0);
+
+        unsafe { std::env::set_var("LISTEN_FDS", "not_a_number") };
+        assert_eq!(ContainerBuilderImpl::parse_listen_fds_from_env(), 0);
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LISTEN_FDS", v) },
+            None => unsafe { std::env::remove_var("LISTEN_FDS") },
+        }
     }
 }
