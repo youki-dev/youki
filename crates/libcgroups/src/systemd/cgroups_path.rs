@@ -33,6 +33,10 @@ impl TryFrom<&Path> for CgroupsPath {
             return Err(CgroupsPathError::NoPath);
         }
 
+        if cgroups_path.is_absolute() {
+            return Err(CgroupsPathError::MalformedPath(cgroups_path.to_path_buf()));
+        }
+
         let parts = cgroups_path
             .to_str()
             .ok_or_else(|| CgroupsPathError::InvalidUtf8(cgroups_path.to_path_buf()))?
@@ -121,6 +125,20 @@ mod tests {
         assert!(CgroupsPath::try_from(Path::new("foo")).is_err());
         // Too many ':'-separated parts.
         assert!(CgroupsPath::try_from(Path::new("a:b:c:d")).is_err());
+    }
+
+    #[test]
+    fn test_systemd_cgroups_path_rejects_absolute_path() {
+        for raw in ["/", "/foo/bar", "/foo:bar", "/foo:bar:baz"] {
+            let path = Path::new(raw);
+            assert!(
+                matches!(
+                    CgroupsPath::try_from(path),
+                    Err(CgroupsPathError::MalformedPath(ref p)) if p == path
+                ),
+                "expected MalformedPath for {raw:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

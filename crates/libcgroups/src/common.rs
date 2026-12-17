@@ -436,16 +436,20 @@ pub fn create_cgroup_manager_with_root(
         CgroupSetup::Legacy | CgroupSetup::Hybrid => {
             Ok(create_v1_cgroup_manager(cgroup_path)?.any())
         }
-        CgroupSetup::Unified => {
-            // ref https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#cgroups-path
-            if cgroup_path.is_absolute() || !config.systemd_cgroup {
-                return Ok(create_v2_cgroup_manager(root, cgroup_path)?.any());
-            }
-            Ok(
-                create_systemd_cgroup_manager(root, cgroup_path, config.container_name.as_str())?
-                    .any(),
-            )
-        }
+        CgroupSetup::Unified => create_unified_cgroup_manager(root, config),
+    }
+}
+
+fn create_unified_cgroup_manager(
+    root: &Path,
+    config: CgroupConfig,
+) -> Result<AnyCgroupManager, CreateCgroupSetupError> {
+    let cgroup_path = config.cgroup_path.as_path();
+    // ref https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#cgroups-path
+    if config.systemd_cgroup {
+        Ok(create_systemd_cgroup_manager(root, cgroup_path, config.container_name.as_str())?.any())
+    } else {
+        Ok(create_v2_cgroup_manager(root, cgroup_path)?.any())
     }
 }
 
@@ -900,6 +904,62 @@ mod tests {
                 root.join_safely(input).unwrap(),
                 PathBuf::from(expected),
                 "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unified_cgroup_manager_uses_v2_when_systemd_disabled() {
+        let root = Path::new("/sys/fs/cgroup");
+        for raw in ["/a/b", "a/b", "system.slice:youki:test"] {
+            let config = CgroupConfig {
+                cgroup_path: PathBuf::from(raw),
+                systemd_cgroup: false,
+                container_name: "test".to_string(),
+            };
+            let res = create_unified_cgroup_manager(root, config);
+            #[cfg(feature = "v2")]
+            assert!(
+                matches!(res, Ok(AnyCgroupManager::V2(_))),
+                "expected v2 manager for {raw:?}"
+            );
+            #[cfg(not(feature = "v2"))]
+            assert!(
+                matches!(
+                    res,
+                    Err(CreateCgroupSetupError::V2(
+                        v2::manager::V2ManagerError::NotEnabled
+                    ))
+                ),
+                "expected v2 NotEnabled error for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unified_cgroup_manager_does_not_fallback_to_v2_for_absolute_path() {
+        let root = Path::new("/sys/fs/cgroup");
+        for raw in ["/my/cgroup", "/foo:bar:baz"] {
+            let config = CgroupConfig {
+                cgroup_path: PathBuf::from(raw),
+                systemd_cgroup: true,
+                container_name: "test".to_string(),
+            };
+            let res = create_unified_cgroup_manager(root, config);
+            #[cfg(not(feature = "systemd"))]
+            assert!(
+                matches!(
+                    res,
+                    Err(CreateCgroupSetupError::Systemd(
+                        systemd::manager::SystemdManagerError::NotEnabled
+                    ))
+                ),
+                "expected systemd NotEnabled error for {raw:?}"
+            );
+            #[cfg(feature = "systemd")]
+            assert!(
+                matches!(res, Err(CreateCgroupSetupError::Systemd(_))),
+                "expected systemd error instead of cgroupfs v2 fallback for {raw:?}"
             );
         }
     }
