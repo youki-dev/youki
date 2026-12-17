@@ -88,35 +88,27 @@ impl Devices {
         systemd_version: u32,
         properties: &mut HashMap<&str, Variant>,
     ) -> Result<(), SystemdDevicesError> {
+        if options.skip_devices {
+            return Ok(());
+        }
+
         // An absent rule list is not a request for unrestricted access, and the cgroupfs
         // path (v2::devices::controller) does not read it as one either.
         let devices = options.resources.devices().as_deref().unwrap_or_default();
 
         let emulator = Emulator::from_spec(devices);
 
-        // Leave rules containing a deny to the existing eBPF emulator. Even a redundant
-        // deny falls back to an empty DeviceAllow list, so the properties can differ from
-        // runc for deny-all + allow X + deny Y. Aligning rule folding with runc belongs to
-        // the FIXME in v2::devices::emulator and is outside this controller's scope.
         let has_deny_rule = emulator.rules.iter().any(|rule| !rule.allow());
 
-        if emulator.default_allow && !has_deny_rule {
+        // Allow-all, and any rule list that keeps a deny, get auto with no DeviceAllow, so
+        // systemd attaches no device filter and the eBPF filter is the only one. DeviceAllow
+        // cannot express a deny, and with strict systemd would attach a deny-all filter on
+        // every daemon-reload and property change, on top of the eBPF one. Even a redundant
+        // deny takes this path, so the properties can differ from runc for
+        // deny-all + allow X + deny Y. Aligning rule folding with runc belongs to the FIXME
+        // in v2::devices::emulator.
+        if emulator.default_allow || has_deny_rule {
             properties.insert("DevicePolicy", Variant::String("auto".to_string()));
-            properties.insert("DeviceAllow", Variant::ArrayStructSS(vec![]));
-            return Ok(());
-        }
-
-        // Whatever goes in the list has to be wrong for these rules, so it is made wrong in
-        // the direction that cannot hand out access the spec refuses. What the container
-        // really gets is the eBPF filter the manager attaches right afterwards, which
-        // detaches the program systemd derives from this list; the list is what remains if
-        // that attach never happens.
-        if has_deny_rule {
-            tracing::warn!(
-                "systemd DeviceAllow cannot express deny rules; sending a deny-all list and \
-                 leaving the rules to the eBPF device filter"
-            );
-            properties.insert("DevicePolicy", Variant::String("strict".to_string()));
             properties.insert("DeviceAllow", Variant::ArrayStructSS(vec![]));
             return Ok(());
         }
@@ -315,6 +307,7 @@ Block devices:
             freezer_state: None,
             oom_score_adj: None,
             disable_oom_killer: false,
+            skip_devices: false,
         };
         let mut props: HashMap<&str, Variant> = HashMap::new();
         Devices::apply_devices_from(proc_devices, &opt, systemd_version, &mut props)?;
@@ -366,6 +359,33 @@ Block devices:
     }
 
     #[test]
+    fn test_skip_devices_writes_no_device_properties() {
+        // An update must leave the unit's device properties alone, so systemd keeps
+        // deriving its filter from the rules the container was created with.
+        let rule = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::A)
+            .allow(true)
+            .build()
+            .unwrap();
+        let resources = resources(vec![rule]);
+        let mut props: HashMap<&str, Variant> = HashMap::new();
+        let opt = ControllerOpt {
+            resources: &resources,
+            freezer_state: None,
+            oom_score_adj: None,
+            disable_oom_killer: false,
+            skip_devices: true,
+        };
+
+        Devices::apply_devices_from(PROC_DEVICES, &opt, 245, &mut props).unwrap();
+
+        assert!(
+            !props.contains_key("DevicePolicy") && !props.contains_key("DeviceAllow"),
+            "a skipped update must not send device properties, got {props:?}"
+        );
+    }
+
+    #[test]
     fn test_allow_all_sets_auto_policy() {
         let rule = LinuxDeviceCgroupBuilder::default()
             .typ(LinuxDeviceType::A)
@@ -379,9 +399,9 @@ Block devices:
     }
 
     #[test]
-    fn test_blacklist_with_deny_rule_falls_back_to_deny_all() {
-        // Dropping the deny rule here would leave every device allowed, so the list has to
-        // come out empty and leave the rules to the eBPF filter.
+    fn test_blacklist_with_deny_rule_leaves_devices_to_ebpf() {
+        // DeviceAllow cannot express the deny, so the unit gets auto with no DeviceAllow
+        // and the rules are left to the eBPF filter.
         let allow_all = LinuxDeviceCgroupBuilder::default()
             .typ(LinuxDeviceType::A)
             .allow(true)
@@ -395,7 +415,7 @@ Block devices:
             .unwrap();
         let props = apply(&resources(vec![allow_all, deny_char]), 245);
 
-        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert_eq!(get_policy(&props).as_deref(), Some("auto"));
         assert!(
             get_allow(&props).is_empty(),
             "expected an empty allow list, got {:?}",
@@ -661,9 +681,9 @@ Block devices:
     }
 
     #[test]
-    fn test_deny_rule_falls_back_to_deny_all() {
-        // Skipping the deny rule would grant the write the spec takes away again, because
-        // the default rules allow /dev/null.
+    fn test_deny_rule_leaves_devices_to_ebpf() {
+        // A deny on /dev/null, which the default rules allow, still counts as a deny, so the
+        // unit gets auto with no DeviceAllow.
         let allow_null = LinuxDeviceCgroupBuilder::default()
             .typ(LinuxDeviceType::C)
             .major(1_i64)
@@ -682,7 +702,7 @@ Block devices:
             .unwrap();
         let props = apply(&resources(vec![allow_null, deny_write]), 245);
 
-        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert_eq!(get_policy(&props).as_deref(), Some("auto"));
         assert!(
             get_allow(&props).is_empty(),
             "expected an empty allow list, got {:?}",
