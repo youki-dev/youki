@@ -10,6 +10,7 @@ use oci_spec::runtime::Spec;
 
 use super::{Container, ContainerStatus};
 use crate::error::{CreateContainerError, LibcontainerError, MissingSpecError};
+use crate::hooks;
 use crate::notify_socket::NotifyListener;
 use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::intel_rdt::{cleanup_intel_rdt, setup_intel_rdt};
@@ -74,13 +75,24 @@ pub(super) struct ContainerBuilderImpl {
 
 impl ContainerBuilderImpl {
     pub(super) fn create(&mut self) -> Result<(Pid, Option<OwnedFd>), LibcontainerError> {
-        match self.run_container() {
+        let mut init_created = false;
+        match self.run_container(&mut init_created) {
             Ok(ret) => Ok(ret),
             Err(outer) => {
                 // Only the init container should be cleaned up in the case of
                 // an error.
                 let cleanup_err = if self.is_init_container() {
-                    self.cleanup_container().err()
+                    let cleanup_err = self.cleanup_container().err();
+                    // OCI runtime spec, lifecycle steps 4, 5, 12 and 13: a
+                    // createRuntime or createContainer hook failure destroys
+                    // the container. The poststop hooks are still invoked.
+                    // Run them for any failure after the init process was
+                    // created, and only if the cleanup succeeded, as `delete`
+                    // does.
+                    if init_created && cleanup_err.is_none() {
+                        self.run_poststop_hooks_after_failed_create();
+                    }
+                    cleanup_err
                 } else {
                     None
                 };
@@ -94,7 +106,12 @@ impl ContainerBuilderImpl {
         matches!(self.container_type, ContainerType::InitContainer)
     }
 
-    fn run_container(&mut self) -> Result<(Pid, Option<OwnedFd>), LibcontainerError> {
+    /// Sets `init_created` once the init process exists (see
+    /// `container_main_process`).
+    fn run_container(
+        &mut self,
+        init_created: &mut bool,
+    ) -> Result<(Pid, Option<OwnedFd>), LibcontainerError> {
         let linux = self.spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
         let mut final_cgroups_path = self.cgroup_path.clone();
 
@@ -196,12 +213,11 @@ impl ContainerBuilderImpl {
         };
 
         let (init_pid, foreground_pty_fd) =
-            process::container_main_process::container_main_process(&container_args).map_err(
-                |err| {
+            process::container_main_process::container_main_process(&container_args, init_created)
+                .map_err(|err| {
                     tracing::error!("failed to run container process {}", err);
                     LibcontainerError::MainProcess(err)
-                },
-            )?;
+                })?;
 
         let mut intel_rdt_dir = None;
         let mut intel_rdt_monitoring_dir = None;
@@ -215,17 +231,55 @@ impl ContainerBuilderImpl {
         }
 
         if let Some(container) = &mut self.container {
+            // Record init's start time with its pid, so that `start` can tell
+            // init from a process that later reuses the pid. If it cannot be
+            // read, the state records none, and `start` then does not signal
+            // the pid itself.
+            let init_process_start = procfs::process::Process::new(init_pid.as_raw())
+                .and_then(|process| process.stat())
+                .map(|stat| stat.starttime)
+                .ok();
             // update status and pid of the container process
             container
                 .set_status(ContainerStatus::Created)
                 .set_creator(nix::unistd::geteuid().as_raw())
                 .set_pid(init_pid.as_raw())
+                .set_init_process_start(init_process_start)
                 .set_intel_rdt_dir(intel_rdt_dir)
                 .set_intel_rdt_monitoring_dir(intel_rdt_monitoring_dir)
                 .save()?;
         }
 
         Ok((init_pid, foreground_pty_fd))
+    }
+
+    /// Runs the poststop hooks for an init container whose creation failed.
+    /// A failing hook is logged, not returned: the caller gets the create error.
+    fn run_poststop_hooks_after_failed_create(&self) {
+        let Some(container) = &self.container else {
+            return;
+        };
+        let Some(hooks) = self.spec.hooks().as_ref() else {
+            return;
+        };
+        // The container has been destroyed, so the hooks see a stopped state
+        // (the saved state still reads `creating`, and its directory is gone,
+        // so the snapshot is not written back). As in lifecycle step 13, a
+        // failing hook does not stop the hooks after it.
+        let mut state = container.state.clone();
+        state.status = ContainerStatus::Stopped;
+        for hook in hooks.poststop().iter().flatten() {
+            if let Err(err) =
+                hooks::run_hooks(Some(&vec![hook.clone()]), Some(&state), None, None, None)
+            {
+                tracing::warn!(
+                    id = ?container.id(),
+                    ?err,
+                    path = ?hook.path(),
+                    "a post stop hook failed after a failed create"
+                );
+            }
+        }
     }
 
     fn cleanup_container(&self) -> Result<(), LibcontainerError> {

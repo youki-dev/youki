@@ -166,6 +166,24 @@ pub fn delete_container_with_force<P: AsRef<Path>>(id: &str, dir: P) -> Result<C
     Ok(res)
 }
 
+/// `run --detach`: creates and starts the container in one command.
+/// With `keep`, also passes `--keep`.
+pub fn run_container_detached<P: AsRef<Path>>(id: &str, dir: P, keep: bool) -> Result<Child> {
+    let mut cmd = runtime_command(&dir);
+    cmd.arg("run").arg("--detach");
+    if keep {
+        cmd.arg("--keep");
+    }
+    let res = cmd
+        .arg(id)
+        .arg("--bundle")
+        .arg(dir.as_ref().join("bundle"))
+        .stdin(Stdio::null())
+        .spawn()
+        .context("could not run container")?;
+    Ok(res)
+}
+
 pub fn get_state<P: AsRef<Path>>(id: &str, dir: P) -> Result<(String, String)> {
     sleep(SLEEP_TIME);
     let output = runtime_command(dir)
