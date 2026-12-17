@@ -295,8 +295,28 @@ impl TenantContainerBuilder {
             stdout: self.base.stdout,
             stderr: self.base.stderr,
             as_sibling: self.as_sibling,
-            cgroup_path,
-            sub_cgroup_path: self.sub_cgroup,
+            // In cgroup v2, joining a TenantContainer into a nested container's cgroup may fail
+            // with EBUSY due to the "no internal processes constraint".
+            // If no explicit sub-cgroup is provided, infer the sub-cgroup from the init process
+            // of the landlord and use that.
+            // For a normal landlord container, this remains None.
+            // Ref: https://github.com/youki-dev/youki/issues/3342
+            cgroup_path: cgroup_path.clone(),
+            sub_cgroup_path: match self.sub_cgroup {
+                Some(s) if !s.is_empty() => Some(s),
+                _ => container
+                    .pid()
+                    .and_then(|pid| {
+                        libcgroups::common::infer_init_sub_cgroup(
+                            pid.as_raw() as u32,
+                            &cgroup_path,
+                            container.systemd(),
+                        )
+                    })
+                    .inspect(|s| {
+                        tracing::debug!("inferred sub-cgroup path from landlord container: {s}")
+                    }),
+            },
             process_label: self.process_label,
         };
 
