@@ -1929,9 +1929,11 @@ fn spec_allows_device(
 
 /// Opens each block device node the spec has the runtime create (`linux.devices`) and checks
 /// that reading and writing it are allowed or denied as the spec's device cgroup rules say.
-/// The write check opens the device without writing data. Only block devices: the runtime's
-/// default rules (the same list in runc and youki) allow a few char devices whatever the spec
-/// says, so a char node cannot be checked from the spec alone.
+/// Each node is also opened for reading and writing at once. The write check opens the device
+/// without writing data. Only block devices: the runtime's default rules (the same list in runc
+/// and youki) allow a few char devices whatever the spec says, so a char node cannot be checked
+/// from the spec alone. `spec_allows_device` folds per access bit, so a spec granting read and
+/// write through two separate allow rules is outside what the read+write expectation models.
 pub fn validate_device_cgroup(spec: &Spec) {
     let block_nodes: Vec<_> = spec
         .linux()
@@ -1949,16 +1951,19 @@ pub fn validate_device_cgroup(spec: &Spec) {
     for node in block_nodes {
         let path = node.path();
         let (major, minor) = (node.major(), node.minor());
-        for (access, verb) in [('r', "reading"), ('w', "writing")] {
-            let expected = spec_allows_device(spec, LinuxDeviceType::B, major, minor, access);
-            let mut open_options = fs::OpenOptions::new();
-            open_options.custom_flags(libc::O_NONBLOCK);
-            if access == 'r' {
-                open_options.read(true);
-            } else {
-                open_options.write(true);
-            }
-            let result = open_options.open(path);
+        let allows = |access| spec_allows_device(spec, LinuxDeviceType::B, major, minor, access);
+        let probes = [
+            (true, false, "reading"),
+            (false, true, "writing"),
+            (true, true, "reading and writing"),
+        ];
+        for (read, write, verb) in probes {
+            let expected = (!read || allows('r')) && (!write || allows('w'));
+            let result = fs::OpenOptions::new()
+                .read(read)
+                .write(write)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path);
             // The device cgroup answers before the driver does, so EPERM is the only error
             // it can give; whether a disk with that number exists on the host is not the
             // question.

@@ -1,6 +1,7 @@
 //! Checks the cgroupfs v2 device rules from inside the container with runtimetest's
-//! `device_cgroup` check (block reads and writes). mknod is not checked: both runtimes append
-//! `allow b *:* m` and `allow c *:* m`, and how a deny of it should behave is open in #3911.
+//! `device_cgroup` check (block reads, writes and read+write opens). mknod is not checked: both
+//! runtimes append `allow b *:* m` and `allow c *:* m`, and how a deny of it should behave is
+//! open in #3911.
 
 use std::path::PathBuf;
 

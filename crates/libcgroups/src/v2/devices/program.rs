@@ -136,7 +136,7 @@ impl Program {
 
         if has_access {
             next_rule_offset -= 3;
-            // if (R3 & access != R3 /* use R1 as a temp var */) goto next rule
+            // R1 = R3 & access (use R1 as a temp var)
             self.prog
                 .mov(Source::Reg, RbpfArch::X32)
                 .set_dst(1)
@@ -149,12 +149,25 @@ impl Program {
                 .set_imm(access as i32)
                 .push();
 
-            self.prog
-                .jump_conditional(Cond::NotEquals, Source::Reg)
-                .set_dst(1)
-                .set_src(3)
-                .set_off(next_rule_offset)
-                .push();
+            if rule.allow() {
+                // an allow rule matches when every requested access is in the rule
+                // if (R1 != R3) goto next rule
+                self.prog
+                    .jump_conditional(Cond::NotEquals, Source::Reg)
+                    .set_dst(1)
+                    .set_src(3)
+                    .set_off(next_rule_offset)
+                    .push();
+            } else {
+                // a deny rule matches when any requested access is in the rule
+                // if (R1 == 0) goto next rule
+                self.prog
+                    .jump_conditional(Cond::Equals, Source::Imm)
+                    .set_dst(1)
+                    .set_imm(0)
+                    .set_off(next_rule_offset)
+                    .push();
+            }
         }
 
         if has_major {
@@ -418,6 +431,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_devices_deny_access_overlap() {
+        // deny rules match any request that overlaps their access, so a write
+        // deny after a broader allow stops a read plus write request
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("rwm")
+                .build()
+                .unwrap(),
+            LinuxDeviceCgroupBuilder::default()
+                .allow(false)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("w")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        for (access, expected) in [("r", 1), ("m", 1), ("w", 0), ("rw", 0)] {
+            let ret = prog
+                .execute(LinuxDeviceType::C, 10, 229, access.to_string())
+                .unwrap();
+            assert_eq!(ret, expected, "request {access}");
+        }
+    }
+
+    #[test]
+    fn test_devices_deny_access_overlap_on_allow_all() {
+        // a type 'a' rule clears earlier rules and switches to allow all, so
+        // it must come before the deny rule
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::A)
+                .build()
+                .unwrap(),
+            LinuxDeviceCgroupBuilder::default()
+                .allow(false)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("w")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        for (access, expected) in [("rw", 0), ("r", 1)] {
+            let ret = prog
+                .execute(LinuxDeviceType::C, 10, 229, access.to_string())
+                .unwrap();
+            assert_eq!(ret, expected, "request {access}");
+        }
+    }
+
+    #[test]
+    fn test_devices_allow_access_subset() {
+        // allow rules only match requests covered entirely by their access
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("r")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::C, 10, 229, "rw".to_string())
+            .unwrap();
+        assert_eq!(ret, 0, "request rw");
+
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("rw")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::C, 10, 229, "rw".to_string())
+            .unwrap();
+        assert_eq!(ret, 1, "request rw");
     }
 
     #[test]
