@@ -32,6 +32,8 @@ pub struct ContainerArgs {
     pub notify_listener: NotifyListener,
     /// File descriptors preserved/passed to the container init process.
     pub preserve_fds: i32,
+    /// Number of systemd socket-activation file descriptors from LISTEN_FDS, captured pre-fork.
+    pub listen_fds: i32,
     /// Container state
     pub container: Option<Container>,
     /// Options for new namespace creation

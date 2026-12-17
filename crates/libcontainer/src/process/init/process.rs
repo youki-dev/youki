@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::{env, fs, mem};
+use std::{fs, mem};
 
 use nix::mount::{MntFlags, MsFlags};
 use nix::sched::CloneFlags;
@@ -298,43 +298,15 @@ pub fn container_init_process(
             InitProcessError::SyscallOther(err)
         })?;
 
-    // Take care of LISTEN_FDS used for systemd-active-socket. If the value is
-    // not 0, then we have to preserve those fds as well, and set up the correct
-    // environment variables.
-    let preserve_fds: i32 = match env::var("LISTEN_FDS") {
-        std::result::Result::Ok(listen_fds_str) => {
-            let listen_fds = match listen_fds_str.parse::<i32>() {
-                std::result::Result::Ok(v) => v,
-                Err(error) => {
-                    tracing::warn!(
-                        "LISTEN_FDS entered is not a fd. Ignore the value. {:?}",
-                        error
-                    );
-
-                    0
-                }
-            };
-
-            // The LISTEN_FDS will have to be passed to container init process.
-            // The LISTEN_PID will be set to PID 1. Based on the spec, if
-            // LISTEN_FDS is 0, the variable should be unset, so we just ignore
-            // it here, if it is 0.
-            if listen_fds > 0 {
-                ctx.envs
-                    .insert("LISTEN_FDS".to_owned(), listen_fds.to_string());
-                ctx.envs.insert("LISTEN_PID".to_owned(), 1.to_string());
-            }
-
-            args.preserve_fds + listen_fds
-        }
-        Err(env::VarError::NotPresent) => args.preserve_fds,
-        Err(env::VarError::NotUnicode(value)) => {
-            tracing::warn!(
-                "LISTEN_FDS entered is malformed: {:?}. Ignore the value.",
-                &value
-            );
-            args.preserve_fds
-        }
+    // LISTEN_FDS is captured in the parent process before clone/fork so the
+    // init child never acquires the std::env lock.
+    let preserve_fds: i32 = if args.listen_fds > 0 {
+        ctx.envs
+            .insert("LISTEN_FDS".to_owned(), args.listen_fds.to_string());
+        ctx.envs.insert("LISTEN_PID".to_owned(), 1.to_string());
+        args.preserve_fds + args.listen_fds
+    } else {
+        args.preserve_fds
     };
 
     // Cleanup any extra file descriptors, so the new container process will not
@@ -1093,6 +1065,7 @@ fn set_home_from_path(envs: &mut HashMap<String, String>, dir_home: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::ffi::OsStr;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
