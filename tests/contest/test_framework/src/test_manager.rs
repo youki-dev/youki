@@ -13,6 +13,7 @@ pub(crate) type TestableGroupType = dyn TestableGroup + Sync + Send;
 pub struct TestManager {
     test_groups: BTreeMap<&'static str, Box<TestableGroupType>>,
     cleanup: Vec<Box<dyn Fn() -> Result<()>>>,
+    rootless: bool,
 }
 
 impl Default for TestManager {
@@ -27,6 +28,7 @@ impl TestManager {
         TestManager {
             test_groups: BTreeMap::new(),
             cleanup: Vec::new(),
+            rootless: false,
         }
     }
 
@@ -47,6 +49,18 @@ impl TestManager {
 
     pub fn add_cleanup(&mut self, cleaner: Box<dyn Fn() -> Result<()>>) {
         self.cleanup.push(cleaner)
+    }
+
+    /// only run test groups that support rootless mode; report the others as skipped
+    pub fn set_rootless(&mut self) {
+        self.rootless = true
+    }
+
+    /// Prints a test group as skipped because it does not support rootless mode
+    fn print_rootless_skip(&self, name: &str) {
+        println!("# Start group {name}");
+        println!("skipped\n\tnot supported in rootless mode");
+        println!("# End group {name}\n");
     }
 
     /// Prints the given test results, usually used to print
@@ -72,11 +86,19 @@ impl TestManager {
     }
     /// Run all tests from all tests group
     pub fn run_all(&self) {
+        if self.rootless {
+            for (name, tg) in &self.test_groups {
+                if !tg.rootless() {
+                    self.print_rootless_skip(name);
+                }
+            }
+        }
+
         // Collect all parallel test groups
         let parallel_groups: Vec<_> = self
             .test_groups
             .iter()
-            .filter(|(_, tg)| tg.parallel())
+            .filter(|(_, tg)| tg.parallel() && (!self.rootless || tg.rootless()))
             .collect();
 
         let batch_size = thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -97,7 +119,7 @@ impl TestManager {
         }
 
         for (name, tg) in &self.test_groups {
-            if tg.parallel() {
+            if tg.parallel() || (self.rootless && !tg.rootless()) {
                 continue;
             }
             self.print_test_result(name, &tg.run_all());
@@ -116,6 +138,10 @@ impl TestManager {
             let mut collector = Vec::with_capacity(tests.len());
             for (test_group_name, tests) in &tests {
                 if let Some(tg) = self.test_groups.get(test_group_name) {
+                    if self.rootless && !tg.rootless() {
+                        self.print_rootless_skip(test_group_name);
+                        continue;
+                    }
                     if !tg.parallel() {
                         continue;
                     }
@@ -134,6 +160,9 @@ impl TestManager {
         });
         for (test_group_name, tests) in &tests {
             if let Some(tg) = self.test_groups.get(test_group_name) {
+                if self.rootless && !tg.rootless() {
+                    continue;
+                }
                 if tg.parallel() {
                     continue;
                 }

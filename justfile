@@ -64,6 +64,10 @@ test-oci:
 test-contest *TESTNAME: youki-release contest
     sudo {{ cwd }}/scripts/contest.sh {{ cwd }}/youki {{TESTNAME}}
 
+# run rust oci integration tests in rootless mode, as the current user
+test-contest-rootless *TESTNAME: youki-release contest
+    ROOTLESS=1 {{ cwd }}/scripts/contest.sh {{ cwd }}/youki {{TESTNAME}}
+
 # validate rust oci integration tests on runc
 validate-contest-runc *TESTNAME: contest
     sudo RUNTIME_KIND="runc" {{ cwd }}/scripts/contest.sh runc {{TESTNAME}}
