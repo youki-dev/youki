@@ -10,6 +10,12 @@ This is youki's original integration to verify the behavior of the low-level con
 just test-contest
 ```
 
+To run the tests that support rootless mode as a non-root user, without `sudo`:
+
+```console
+just test-contest-rootless
+```
+
 # How to write
 
 We will not go into detail here, but will explain how to write and add a new test case based on an example test.
