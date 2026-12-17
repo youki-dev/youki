@@ -209,7 +209,6 @@ mod tests {
             get_executable_path("cmd", &path_var).unwrap(),
             tmp.path().join("b").join("cmd")
         );
-        // A name with a slash is never searched for in $PATH.
         let err = get_executable_path("./cmd", &path_var).unwrap_err();
         assert!(err.to_string().contains("no such file or directory"), "{err}");
     }
