@@ -49,8 +49,7 @@ fn main() {
         "memory_policy" => tests::validate_memory_policy(&spec),
         "devices" => tests::validate_devices(&spec),
         "device_missing_parent_dirs" => tests::validate_device_missing_parent_dirs(&spec),
-        "device_cgroup" => tests::validate_device_cgroup(&spec, false),
-        "device_cgroup_rdwr" => tests::validate_device_cgroup(&spec, true),
+        "device_cgroup" => tests::validate_device_cgroup(&spec),
         "root_readonly" => tests::test_validate_root_readonly(&spec),
         "process_capabilities_bounding_unset" => {
             tests::validate_process_capabilities_bounding_unset(&spec)

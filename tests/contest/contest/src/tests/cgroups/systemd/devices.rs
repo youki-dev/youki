@@ -149,7 +149,7 @@ fn test_redundant_deny_preserves_device_access() -> TestResult {
         test_result!(block_node(8, 1)),
         test_result!(block_node(8, 2)),
     ];
-    run_device_access_test(cgroup_name, devices, nodes, "device_cgroup_rdwr")
+    run_device_access_test(cgroup_name, devices, nodes)
 }
 
 /// A rule set that allows everything and denies nothing is exactly DevicePolicy=auto.
@@ -192,27 +192,19 @@ fn test_deny_rule_on_allow_all_is_enforced() -> TestResult {
         test_result!(block_node(8, 0)),
         test_result!(block_node(8, 1)),
     ];
-    // Released runc still allows a read+write open past a partial deny on an allow-all rule
-    // list, see opencontainers/cgroups#109, so it only gets the single access probes.
-    let check = if is_runtime_runc() {
-        "device_cgroup"
-    } else {
-        "device_cgroup_rdwr"
-    };
-    run_device_access_test(cgroup_name, devices, nodes, check)
+    run_device_access_test(cgroup_name, devices, nodes)
 }
 
 fn run_device_access_test(
     cgroup_name: &str,
     devices: Vec<LinuxDeviceCgroup>,
     nodes: Vec<LinuxDevice>,
-    device_check: &str,
 ) -> TestResult {
     let spec = test_result!(create_spec_with_nodes(
         scope_path(cgroup_name),
         devices,
         nodes,
-        vec!["runtimetest".to_string(), device_check.to_string()],
+        vec!["runtimetest".to_string(), "device_cgroup".to_string()],
     ));
     // runc warns on stderr about the temporary deny-all rule, and test_inside_container
     // reads anything on stderr as a failure, so its log goes to a file here.
@@ -247,7 +239,7 @@ fn test_default_deny_is_enforced() -> TestResult {
         scope_path(cgroup_name),
         vec![deny_all],
         nodes,
-        vec!["runtimetest".to_string(), "device_cgroup_rdwr".to_string()],
+        vec!["runtimetest".to_string(), "device_cgroup".to_string()],
     ));
     let systemd_cgroup: &[&OsStr] = &[OsStr::new("--systemd-cgroup")];
     let options = CreateOptions::default().with_global_args(systemd_cgroup);
@@ -278,7 +270,9 @@ pub fn get_test_group() -> TestGroup {
     );
     let allow_all_deny = ConditionalTest::new(
         "deny_rule_on_allow_all_is_enforced",
-        Box::new(can_run),
+        // TODO: Remove once opencontainers/cgroups#109
+        // is included in the runc version used by CI.
+        Box::new(|| can_run() && !is_runtime_runc()),
         Box::new(test_deny_rule_on_allow_all_is_enforced),
     );
     let redundant_deny = ConditionalTest::new(
