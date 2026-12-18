@@ -15,10 +15,10 @@ use crate::network::network_device::dev_change_net_namespace;
 use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::fork::{self, CloneCb};
 use crate::process::idmapped_mount::{
-    IdmappedMountError, MountFdService, mount_fd_service_required,
+    IdmappedMountError, MountFdService, mount_fd_request, mount_fd_service_required,
 };
 use crate::process::message::{Message, MountMsg, format_error_chain};
-use crate::process::{channel, container_intermediate_process, mount_fd_request};
+use crate::process::{channel, container_intermediate_process};
 use crate::syscall::SyscallError;
 use crate::user_ns::UserNamespaceConfig;
 
@@ -197,13 +197,9 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
         let (msg, fd) = init_main_receiver.recv_init_message()?;
         match sequence.accept(&msg)? {
             InitRequest::MountFd => {
-                let Message::AskMountFd(request) = msg else {
-                    unreachable!("mount fd request must carry a mount fd payload")
-                };
                 handle_mount_fd_request(
                     mount_fd_service.as_ref(),
                     expected_mount_fd_requests.next(),
-                    request,
                     &mut init_sender,
                 )?;
             }
@@ -365,7 +361,7 @@ impl TryFrom<&Message> for InitRequest {
 
     fn try_from(message: &Message) -> std::result::Result<Self, Self::Error> {
         match message {
-            Message::AskMountFd(_) => Ok(Self::MountFd),
+            Message::AskMountFd => Ok(Self::MountFd),
             Message::HookRequest => Ok(Self::Hooks),
             Message::SetupNetworkDeviceReady => Ok(Self::Network),
             Message::SeccompNotify => Ok(Self::Seccomp),
@@ -497,7 +493,6 @@ fn handle_hook_request(
 fn handle_mount_fd_request(
     service: Option<&MountFdService>,
     expected_request: Option<std::result::Result<MountMsg, IdmappedMountError>>,
-    request: MountMsg,
     init_sender: &mut channel::InitSender,
 ) -> Result<()> {
     // Init blocks until it gets a reply, so answer it even when failing.
@@ -508,7 +503,7 @@ fn handle_mount_fd_request(
             tracing::warn!(?send_err, "failed to send mount fd error to init");
         }
         return Err(ProcessError::Channel(
-            channel::ChannelError::UnexpectedInitMessage(Box::new(Message::AskMountFd(request))),
+            channel::ChannelError::UnexpectedInitMessage(Box::new(Message::AskMountFd)),
         ));
     };
 
@@ -521,28 +516,16 @@ fn handle_mount_fd_request(
             return Err(err.into());
         }
         None => {
-            let err = IdmappedMountError::UnexpectedRequest {
-                received: Box::new(request),
-            };
+            let err = IdmappedMountError::UnexpectedRequest;
             if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
                 tracing::warn!(?send_err, "failed to send mount fd error to init");
             }
             return Err(err.into());
         }
     };
-    if expected != request {
-        let err = IdmappedMountError::RequestMismatch {
-            expected: Box::new(expected),
-            received: Box::new(request),
-        };
-        if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
-            tracing::warn!(?send_err, "failed to send mount fd error to init");
-        }
-        return Err(err.into());
-    }
 
     // Main process -> worker: block until the worker replies.
-    match service.request_mount_fd(request) {
+    match service.request_mount_fd(expected) {
         Ok(mount_fd) => {
             // Main process -> init: send the fd over the init channel.
             init_sender.send_mount_fd_reply(mount_fd.as_raw_fd())?;
@@ -722,11 +705,7 @@ mod tests {
     use crate::user_ns::UserNamespaceIDMapper;
 
     fn mount_fd_request() -> Message {
-        Message::AskMountFd(MountMsg {
-            source: PathBuf::from("/src"),
-            idmap: None,
-            clone_mount_tree_recursively: false,
-        })
+        Message::AskMountFd
     }
 
     fn expected_mount_fd_request() -> Result<MountMsg> {
@@ -907,13 +886,9 @@ mod tests {
     fn handle_mount_fd_request_without_service_is_unexpected() -> Result<()> {
         let (mut init_sender, mut init_receiver) = channel::init_channel()?;
         let expected_request = expected_mount_fd_request()?;
-        let Message::AskMountFd(request) = mount_fd_request() else {
-            unreachable!()
-        };
 
-        let err =
-            handle_mount_fd_request(None, Some(Ok(expected_request)), request, &mut init_sender)
-                .unwrap_err();
+        let err = handle_mount_fd_request(None, Some(Ok(expected_request)), &mut init_sender)
+            .unwrap_err();
         assert!(matches!(
             err,
             ProcessError::Channel(channel::ChannelError::UnexpectedInitMessage(_))
@@ -930,41 +905,10 @@ mod tests {
             .map_err(ProcessError::IdmappedMount)?;
         let request = expected_mount_fd_request()?;
 
-        handle_mount_fd_request(
-            Some(&service),
-            Some(Ok(request.clone())),
-            request,
-            &mut init_sender,
-        )?;
+        handle_mount_fd_request(Some(&service), Some(Ok(request.clone())), &mut init_sender)?;
 
         let mount_fd = init_receiver.wait_for_mount_fd_reply()?;
         assert!(mount_fd.as_raw_fd() >= 0);
-        Ok(())
-    }
-
-    #[test]
-    fn handle_mount_fd_request_rejects_request_that_differs_from_spec() -> Result<()> {
-        let (mut init_sender, mut init_receiver) = channel::init_channel()?;
-        let service = MountFdService::start(Pid::this(), SyscallType::Test)
-            .map_err(ProcessError::IdmappedMount)?;
-        let expected_request = expected_mount_fd_request()?;
-        let Message::AskMountFd(request) = mount_fd_request() else {
-            unreachable!()
-        };
-
-        let err = handle_mount_fd_request(
-            Some(&service),
-            Some(Ok(expected_request)),
-            request,
-            &mut init_sender,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ProcessError::IdmappedMount(IdmappedMountError::RequestMismatch { .. })
-        ));
-        let reply_err = init_receiver.wait_for_mount_fd_reply().unwrap_err();
-        assert!(matches!(reply_err, channel::ChannelError::MountFdError(_)));
         Ok(())
     }
 
@@ -973,13 +917,10 @@ mod tests {
         let (mut init_sender, mut init_receiver) = channel::init_channel()?;
         let service = MountFdService::start(Pid::this(), SyscallType::Test)
             .map_err(ProcessError::IdmappedMount)?;
-        let request = expected_mount_fd_request()?;
-
-        let err =
-            handle_mount_fd_request(Some(&service), None, request, &mut init_sender).unwrap_err();
+        let err = handle_mount_fd_request(Some(&service), None, &mut init_sender).unwrap_err();
         assert!(matches!(
             err,
-            ProcessError::IdmappedMount(IdmappedMountError::UnexpectedRequest { .. })
+            ProcessError::IdmappedMount(IdmappedMountError::UnexpectedRequest)
         ));
         let reply_err = init_receiver.wait_for_mount_fd_reply().unwrap_err();
         assert!(matches!(reply_err, channel::ChannelError::MountFdError(_)));
@@ -993,13 +934,9 @@ mod tests {
             .map_err(ProcessError::IdmappedMount)?;
         let request = expected_mount_fd_request()?;
 
-        let err = handle_mount_fd_request(
-            Some(&service),
-            Some(Ok(request.clone())),
-            request,
-            &mut init_sender,
-        )
-        .unwrap_err();
+        let err =
+            handle_mount_fd_request(Some(&service), Some(Ok(request.clone())), &mut init_sender)
+                .unwrap_err();
         assert!(matches!(
             err,
             ProcessError::IdmappedMount(IdmappedMountError::JoinMountNamespace(_))

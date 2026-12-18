@@ -40,15 +40,8 @@ pub enum IdmappedMountError {
     OpenHostProcfs(String),
     #[error("invalid idmapped mount request: {0}")]
     InvalidRequest(String),
-    #[error(
-        "mount fd request does not match the spec: expected {expected:?}, received {received:?}"
-    )]
-    RequestMismatch {
-        expected: Box<MountMsg>,
-        received: Box<MountMsg>,
-    },
-    #[error("unexpected mount fd request after all idmapped mounts in the spec: {received:?}")]
-    UnexpectedRequest { received: Box<MountMsg> },
+    #[error("unexpected mount fd request after all idmapped mounts in the spec")]
+    UnexpectedRequest,
     #[error("idmapped mounts require open_tree/mount_setattr support (Linux 5.12+)")]
     NotSupported(#[source] SyscallError),
     #[error("failed to attach id-mapping, the source filesystem may not support idmapped mounts")]
@@ -509,6 +502,67 @@ mod tests {
             ContainerType::TenantContainer { exec_notify_fd: -1 },
             &spec
         ));
+    }
+
+    #[test]
+    fn mount_fd_request_uses_container_userns_and_mount_flags() -> Result<()> {
+        let mount = MountBuilder::default()
+            .destination(PathBuf::from("/mnt"))
+            .typ("bind")
+            .source(PathBuf::from("/src"))
+            .options(vec!["rbind".to_string(), "ridmap".to_string()])
+            .build()?;
+
+        let request = mount_fd_request(&mount)?;
+
+        assert_eq!(
+            request,
+            MountMsg {
+                source: PathBuf::from("/src"),
+                idmap: Some(MountIdMap {
+                    userns_source: MountIdMapUsernsSource::ContainerUserns,
+                    apply_idmap_recursively: true,
+                }),
+                clone_mount_tree_recursively: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mount_fd_request_uses_mount_mappings() -> Result<()> {
+        let uid_mapping = LinuxIdMappingBuilder::default()
+            .container_id(0_u32)
+            .host_id(1000_u32)
+            .size(1_u32)
+            .build()?;
+        let gid_mapping = LinuxIdMappingBuilder::default()
+            .container_id(0_u32)
+            .host_id(2000_u32)
+            .size(1_u32)
+            .build()?;
+        let mount = MountBuilder::default()
+            .destination(PathBuf::from("/mnt"))
+            .typ("bind")
+            .source(PathBuf::from("/src"))
+            .options(vec!["bind".to_string(), "idmap".to_string()])
+            .uid_mappings(vec![uid_mapping])
+            .gid_mappings(vec![gid_mapping])
+            .build()?;
+
+        let request = mount_fd_request(&mount)?;
+
+        assert_eq!(
+            request.idmap,
+            Some(MountIdMap {
+                userns_source: MountIdMapUsernsSource::Mappings {
+                    uid_mappings: vec![uid_mapping],
+                    gid_mappings: vec![gid_mapping],
+                },
+                apply_idmap_recursively: false,
+            })
+        );
+        Ok(())
     }
 
     #[test]

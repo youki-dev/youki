@@ -33,9 +33,7 @@ use super::symlink::Symlink;
 use super::symlink::SymlinkError;
 use super::utils::{MountOptionConfig, is_bind, is_recursive_bind, mkdir_all, parse_mount};
 use crate::container::mount_validation::is_idmap_requested;
-#[cfg(test)]
-use crate::process::message::MountMsg;
-use crate::process::{channel, mount_fd_request};
+use crate::process::channel;
 use crate::syscall::syscall::create_syscall;
 use crate::syscall::{Syscall, SyscallError, linux};
 use crate::utils::{PathBufExt, retry};
@@ -231,8 +229,7 @@ impl Mount {
     ) -> Result<()> {
         let root = Root::open(options.root)?;
         let container_dest = mount.destination();
-        let msg = mount_fd_request(mount).map_err(|err| MountError::Other(err.into()))?;
-        mount_channels.main.request_mount_fd(msg).map_err(|err| {
+        mount_channels.main.request_mount_fd().map_err(|err| {
             tracing::error!("failed to request mount fd: {}", err);
             MountError::Other(err.into())
         })?;
@@ -1414,10 +1411,8 @@ mod tests {
     use std::thread;
 
     use anyhow::{Context, Ok, Result};
-    use oci_spec::runtime::LinuxIdMappingBuilder;
 
     use super::*;
-    use crate::process::message::{MountIdMap, MountIdMapUsernsSource};
     use crate::syscall::test::{ArgName, FsconfigArgs, FsopenArgs, MountArgs, TestHelperSyscall};
 
     fn helper_syscall(m: &Mount) -> &TestHelperSyscall {
@@ -1427,11 +1422,11 @@ mod tests {
             .unwrap()
     }
 
-    fn setup_idmapped_mount_and_capture_request(
+    fn setup_idmapped_mount_with_fd_reply(
         mounter: &Mount,
         mount: &SpecMount,
         options: &MountOptions<'_>,
-    ) -> Result<MountMsg> {
+    ) -> Result<()> {
         let source = mount
             .source()
             .as_ref()
@@ -1439,12 +1434,12 @@ mod tests {
         let mount_fd = std::fs::File::open(source)?;
         let (mut main_sender, mut main_receiver) = channel::main_channel()?;
         let (mut init_sender, mut init_receiver) = channel::init_channel()?;
-        let service = thread::spawn(move || -> Result<MountMsg> {
-            let request = main_receiver.wait_for_mount_fd_request()?;
+        let service = thread::spawn(move || -> Result<()> {
+            main_receiver.wait_for_mount_fd_request()?;
             init_sender.send_mount_fd_reply(mount_fd.as_raw_fd())?;
             main_receiver.close()?;
             init_sender.close()?;
-            Ok(request)
+            Ok(())
         });
         let mut mount_channels = MountChannels {
             main: &mut main_sender,
@@ -2364,137 +2359,6 @@ mod tests {
     }
 
     #[test]
-    fn setup_idmapped_mount_constructs_bind_idmap_request() -> Result<()> {
-        let rootfs = tempfile::tempdir()?;
-        let source = tempfile::tempdir()?;
-        let mount = SpecMountBuilder::default()
-            .destination(PathBuf::from("/mnt"))
-            .typ("bind")
-            .source(source.path().to_path_buf())
-            .options(vec!["bind".to_string(), "idmap".to_string()])
-            .build()?;
-        let options = MountOptions {
-            root: rootfs.path(),
-            label: None,
-            cgroup_ns: true,
-        };
-
-        let request = setup_idmapped_mount_and_capture_request(&Mount::new(), &mount, &options)?;
-
-        assert_eq!(request.source, source.path());
-        assert!(!request.clone_mount_tree_recursively);
-        assert_eq!(
-            request.idmap,
-            Some(MountIdMap {
-                userns_source: MountIdMapUsernsSource::ContainerUserns,
-                apply_idmap_recursively: false,
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn setup_idmapped_mount_constructs_rbind_idmap_request() -> Result<()> {
-        let rootfs = tempfile::tempdir()?;
-        let source = tempfile::tempdir()?;
-        let mount = SpecMountBuilder::default()
-            .destination(PathBuf::from("/mnt"))
-            .typ("bind")
-            .source(source.path().to_path_buf())
-            .options(vec!["rbind".to_string(), "idmap".to_string()])
-            .build()?;
-        let options = MountOptions {
-            root: rootfs.path(),
-            label: None,
-            cgroup_ns: true,
-        };
-
-        let request = setup_idmapped_mount_and_capture_request(&Mount::new(), &mount, &options)?;
-
-        assert!(request.clone_mount_tree_recursively);
-        assert_eq!(
-            request.idmap,
-            Some(MountIdMap {
-                userns_source: MountIdMapUsernsSource::ContainerUserns,
-                apply_idmap_recursively: false,
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn setup_idmapped_mount_constructs_rbind_ridmap_request() -> Result<()> {
-        let rootfs = tempfile::tempdir()?;
-        let source = tempfile::tempdir()?;
-        let mount = SpecMountBuilder::default()
-            .destination(PathBuf::from("/mnt"))
-            .typ("bind")
-            .source(source.path().to_path_buf())
-            .options(vec!["rbind".to_string(), "ridmap".to_string()])
-            .build()?;
-        let options = MountOptions {
-            root: rootfs.path(),
-            label: None,
-            cgroup_ns: true,
-        };
-
-        let request = setup_idmapped_mount_and_capture_request(&Mount::new(), &mount, &options)?;
-
-        assert!(request.clone_mount_tree_recursively);
-        assert_eq!(
-            request.idmap,
-            Some(MountIdMap {
-                userns_source: MountIdMapUsernsSource::ContainerUserns,
-                apply_idmap_recursively: true,
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn setup_idmapped_mount_constructs_mapping_request() -> Result<()> {
-        let rootfs = tempfile::tempdir()?;
-        let source = tempfile::tempdir()?;
-        let uid_mapping = LinuxIdMappingBuilder::default()
-            .container_id(0_u32)
-            .host_id(1000_u32)
-            .size(1_u32)
-            .build()?;
-        let gid_mapping = LinuxIdMappingBuilder::default()
-            .container_id(0_u32)
-            .host_id(2000_u32)
-            .size(1_u32)
-            .build()?;
-        let mount = SpecMountBuilder::default()
-            .destination(PathBuf::from("/mnt"))
-            .typ("bind")
-            .source(source.path().to_path_buf())
-            .options(vec!["bind".to_string(), "idmap".to_string()])
-            .uid_mappings(vec![uid_mapping])
-            .gid_mappings(vec![gid_mapping])
-            .build()?;
-        let options = MountOptions {
-            root: rootfs.path(),
-            label: None,
-            cgroup_ns: true,
-        };
-
-        let request = setup_idmapped_mount_and_capture_request(&Mount::new(), &mount, &options)?;
-
-        assert_eq!(
-            request.idmap,
-            Some(MountIdMap {
-                userns_source: MountIdMapUsernsSource::Mappings {
-                    uid_mappings: vec![uid_mapping],
-                    gid_mappings: vec![gid_mapping],
-                },
-                apply_idmap_recursively: false,
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
     fn setup_idmapped_mount_creates_destinations_inside_rootfs() -> Result<()> {
         let rootfs = tempfile::tempdir()?;
         let source_dir = tempfile::tempdir()?;
@@ -2523,7 +2387,7 @@ mod tests {
                 .build()?;
             let mounter = Mount::new();
 
-            setup_idmapped_mount_and_capture_request(&mounter, &mount, &options)?;
+            setup_idmapped_mount_with_fd_reply(&mounter, &mount, &options)?;
 
             let created = rootfs.path().join(destination.strip_prefix("/")?);
             assert_eq!(created.is_dir(), is_dir);
