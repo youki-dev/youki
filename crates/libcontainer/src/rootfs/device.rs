@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::OwnedFd;
@@ -88,8 +89,10 @@ impl Device {
         I: IntoIterator<Item = &'a LinuxDevice>,
     {
         let old_mode = umask(Mode::from_bits_truncate(0o000));
+        let mut seen_paths = HashSet::new();
         let result = devices
             .into_iter()
+            .filter(|dev| seen_paths.insert(dev.path().as_path()))
             .map(|dev| {
                 if !dev.path().is_absolute() {
                     tracing::error!("{:?} is not an absolute device path", dev.path());
@@ -579,5 +582,57 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn test_create_devices_deduplicates_duplicate_paths() -> Result<()> {
+        let tmp_dir = tempfile::tempdir()?;
+        let device = Device::new_with_syscall(Box::<TestHelperSyscall>::default());
+
+        let dev1 = LinuxDeviceBuilder::default()
+            .path(PathBuf::from("/dev/null"))
+            .major(1)
+            .minor(3)
+            .typ(LinuxDeviceType::C)
+            .file_mode(0o666u32)
+            .build()
+            .unwrap();
+        let dev2 = LinuxDeviceBuilder::default()
+            .path(PathBuf::from("/dev/null"))
+            .major(1)
+            .minor(3)
+            .typ(LinuxDeviceType::C)
+            .file_mode(0o644u32)
+            .build()
+            .unwrap();
+
+        device.create_devices(tmp_dir.path(), [&dev1, &dev2], false)?;
+
+        let mknod_args = device
+            .syscall
+            .as_any()
+            .downcast_ref::<TestHelperSyscall>()
+            .unwrap()
+            .get_mknod_args();
+        assert_eq!(
+            1,
+            mknod_args.len(),
+            "expected duplicate device path /dev/null to be mknod'd only once"
+        );
+
+        let bind_device = Device::new_with_syscall(Box::<TestHelperSyscall>::default());
+        bind_device.create_devices(tmp_dir.path(), [&dev1, &dev2], true)?;
+        let mount_args = bind_device
+            .syscall
+            .as_any()
+            .downcast_ref::<TestHelperSyscall>()
+            .unwrap()
+            .get_mount_args();
+        assert_eq!(
+            1,
+            mount_args.len(),
+            "expected duplicate device path /dev/null to be bind-mounted only once"
+        );
+        Ok(())
     }
 }
