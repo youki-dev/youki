@@ -8,6 +8,7 @@ pub mod container_main_process;
 pub mod cpu_affinity;
 mod fork;
 mod idmapped_mount;
+pub(crate) use idmapped_mount::mount_fd_request;
 pub mod init;
 pub mod intel_rdt;
 pub mod memory_policy;

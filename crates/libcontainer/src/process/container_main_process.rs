@@ -9,6 +9,7 @@ use nix::unistd::Pid;
 use oci_spec::runtime::{Linux, LinuxNamespaceType, Spec};
 
 use crate::container::Container;
+use crate::container::mount_validation::is_idmap_requested;
 use crate::hooks;
 use crate::network::network_device::dev_change_net_namespace;
 use crate::process::args::{ContainerArgs, ContainerType};
@@ -17,7 +18,7 @@ use crate::process::idmapped_mount::{
     IdmappedMountError, MountFdService, mount_fd_service_required,
 };
 use crate::process::message::{Message, MountMsg, format_error_chain};
-use crate::process::{channel, container_intermediate_process};
+use crate::process::{channel, container_intermediate_process, mount_fd_request};
 use crate::syscall::SyscallError;
 use crate::user_ns::UserNamespaceConfig;
 
@@ -53,6 +54,14 @@ pub enum ProcessError {
 type Result<T> = std::result::Result<T, ProcessError>;
 
 pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Option<OwnedFd>)> {
+    let mut expected_mount_fd_requests = container_args
+        .spec
+        .mounts()
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|mount| is_idmap_requested(mount))
+        .map(mount_fd_request);
     // We use a set of channels to communicate between parent and child process.
     // Each channel is uni-directional. Because we will pass these channel to
     // cloned process, we have to be deligent about closing any unused channel.
@@ -191,7 +200,12 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
                 let Message::AskMountFd(request) = msg else {
                     unreachable!("mount fd request must carry a mount fd payload")
                 };
-                handle_mount_fd_request(mount_fd_service.as_ref(), request, &mut init_sender)?;
+                handle_mount_fd_request(
+                    mount_fd_service.as_ref(),
+                    expected_mount_fd_requests.next(),
+                    request,
+                    &mut init_sender,
+                )?;
             }
             InitRequest::Ready => break fd,
             InitRequest::Hooks => {
@@ -482,6 +496,7 @@ fn handle_hook_request(
 
 fn handle_mount_fd_request(
     service: Option<&MountFdService>,
+    expected_request: Option<std::result::Result<MountMsg, IdmappedMountError>>,
     request: MountMsg,
     init_sender: &mut channel::InitSender,
 ) -> Result<()> {
@@ -496,6 +511,35 @@ fn handle_mount_fd_request(
             channel::ChannelError::UnexpectedInitMessage(Box::new(Message::AskMountFd(request))),
         ));
     };
+
+    let expected = match expected_request {
+        Some(Ok(expected)) => expected,
+        Some(Err(err)) => {
+            if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
+                tracing::warn!(?send_err, "failed to send mount fd error to init");
+            }
+            return Err(err.into());
+        }
+        None => {
+            let err = IdmappedMountError::UnexpectedRequest {
+                received: Box::new(request),
+            };
+            if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
+                tracing::warn!(?send_err, "failed to send mount fd error to init");
+            }
+            return Err(err.into());
+        }
+    };
+    if expected != request {
+        let err = IdmappedMountError::RequestMismatch {
+            expected: Box::new(expected),
+            received: Box::new(request),
+        };
+        if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
+            tracing::warn!(?send_err, "failed to send mount fd error to init");
+        }
+        return Err(err.into());
+    }
 
     // Main process -> worker: block until the worker replies.
     match service.request_mount_fd(request) {
@@ -669,12 +713,11 @@ mod tests {
     use anyhow::Result;
     use nix::sched::{CloneFlags, unshare};
     use nix::unistd::{self, getgid, getuid};
-    use oci_spec::runtime::LinuxIdMappingBuilder;
+    use oci_spec::runtime::{LinuxIdMappingBuilder, MountBuilder};
     use serial_test::serial;
 
     use super::*;
     use crate::process::channel::{intermediate_channel, main_channel};
-    use crate::process::message::{MountIdMap, MountIdMapUsernsSource};
     use crate::syscall::syscall::SyscallType;
     use crate::user_ns::UserNamespaceIDMapper;
 
@@ -684,6 +727,18 @@ mod tests {
             idmap: None,
             clone_mount_tree_recursively: false,
         })
+    }
+
+    fn expected_mount_fd_request() -> Result<MountMsg> {
+        let mount = MountBuilder::default()
+            .destination(PathBuf::from("/mnt"))
+            .typ("bind")
+            .source(PathBuf::from("/src"))
+            .options(vec!["bind".to_string(), "idmap".to_string()])
+            .build()?;
+        let request = crate::process::idmapped_mount::mount_fd_request(&mount)
+            .map_err(ProcessError::IdmappedMount)?;
+        Ok(request)
     }
 
     #[test]
@@ -851,11 +906,14 @@ mod tests {
     #[test]
     fn handle_mount_fd_request_without_service_is_unexpected() -> Result<()> {
         let (mut init_sender, mut init_receiver) = channel::init_channel()?;
+        let expected_request = expected_mount_fd_request()?;
         let Message::AskMountFd(request) = mount_fd_request() else {
             unreachable!()
         };
 
-        let err = handle_mount_fd_request(None, request, &mut init_sender).unwrap_err();
+        let err =
+            handle_mount_fd_request(None, Some(Ok(expected_request)), request, &mut init_sender)
+                .unwrap_err();
         assert!(matches!(
             err,
             ProcessError::Channel(channel::ChannelError::UnexpectedInitMessage(_))
@@ -870,16 +928,14 @@ mod tests {
         let (mut init_sender, mut init_receiver) = channel::init_channel()?;
         let service = MountFdService::start(Pid::this(), SyscallType::Test)
             .map_err(ProcessError::IdmappedMount)?;
-        let request = MountMsg {
-            source: PathBuf::from("/src"),
-            idmap: Some(MountIdMap {
-                userns_source: MountIdMapUsernsSource::ContainerUserns,
-                apply_idmap_recursively: false,
-            }),
-            clone_mount_tree_recursively: false,
-        };
+        let request = expected_mount_fd_request()?;
 
-        handle_mount_fd_request(Some(&service), request, &mut init_sender)?;
+        handle_mount_fd_request(
+            Some(&service),
+            Some(Ok(request.clone())),
+            request,
+            &mut init_sender,
+        )?;
 
         let mount_fd = init_receiver.wait_for_mount_fd_reply()?;
         assert!(mount_fd.as_raw_fd() >= 0);
@@ -887,18 +943,66 @@ mod tests {
     }
 
     #[test]
-    fn handle_mount_fd_request_reports_worker_error_to_init() -> Result<()> {
+    fn handle_mount_fd_request_rejects_request_that_differs_from_spec() -> Result<()> {
         let (mut init_sender, mut init_receiver) = channel::init_channel()?;
         let service = MountFdService::start(Pid::this(), SyscallType::Test)
             .map_err(ProcessError::IdmappedMount)?;
+        let expected_request = expected_mount_fd_request()?;
         let Message::AskMountFd(request) = mount_fd_request() else {
             unreachable!()
         };
 
-        let err = handle_mount_fd_request(Some(&service), request, &mut init_sender).unwrap_err();
+        let err = handle_mount_fd_request(
+            Some(&service),
+            Some(Ok(expected_request)),
+            request,
+            &mut init_sender,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
-            ProcessError::IdmappedMount(IdmappedMountError::InvalidRequest(_))
+            ProcessError::IdmappedMount(IdmappedMountError::RequestMismatch { .. })
+        ));
+        let reply_err = init_receiver.wait_for_mount_fd_reply().unwrap_err();
+        assert!(matches!(reply_err, channel::ChannelError::MountFdError(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn handle_mount_fd_request_rejects_request_after_expected_mounts() -> Result<()> {
+        let (mut init_sender, mut init_receiver) = channel::init_channel()?;
+        let service = MountFdService::start(Pid::this(), SyscallType::Test)
+            .map_err(ProcessError::IdmappedMount)?;
+        let request = expected_mount_fd_request()?;
+
+        let err =
+            handle_mount_fd_request(Some(&service), None, request, &mut init_sender).unwrap_err();
+        assert!(matches!(
+            err,
+            ProcessError::IdmappedMount(IdmappedMountError::UnexpectedRequest { .. })
+        ));
+        let reply_err = init_receiver.wait_for_mount_fd_reply().unwrap_err();
+        assert!(matches!(reply_err, channel::ChannelError::MountFdError(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn handle_mount_fd_request_reports_worker_error_to_init() -> Result<()> {
+        let (mut init_sender, mut init_receiver) = channel::init_channel()?;
+        let service = MountFdService::start(Pid::from_raw(-1), SyscallType::Test)
+            .map_err(ProcessError::IdmappedMount)?;
+        let request = expected_mount_fd_request()?;
+
+        let err = handle_mount_fd_request(
+            Some(&service),
+            Some(Ok(request.clone())),
+            request,
+            &mut init_sender,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProcessError::IdmappedMount(IdmappedMountError::JoinMountNamespace(_))
         ));
         let reply_err = init_receiver.wait_for_mount_fd_reply().unwrap_err();
         assert!(matches!(reply_err, channel::ChannelError::MountFdError(_)));

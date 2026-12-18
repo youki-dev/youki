@@ -33,8 +33,9 @@ use super::symlink::Symlink;
 use super::symlink::SymlinkError;
 use super::utils::{MountOptionConfig, is_bind, is_recursive_bind, mkdir_all, parse_mount};
 use crate::container::mount_validation::is_idmap_requested;
-use crate::process::channel;
-use crate::process::message::{MountIdMap, MountIdMapUsernsSource, MountMsg};
+#[cfg(test)]
+use crate::process::message::MountMsg;
+use crate::process::{channel, mount_fd_request};
 use crate::syscall::syscall::create_syscall;
 use crate::syscall::{Syscall, SyscallError, linux};
 use crate::utils::{PathBufExt, retry};
@@ -230,31 +231,7 @@ impl Mount {
     ) -> Result<()> {
         let root = Root::open(options.root)?;
         let container_dest = mount.destination();
-        let source = mount.source().as_ref().ok_or(MountError::NoSource)?;
-
-        let userns_source = match (
-            mount.uid_mappings().as_deref(),
-            mount.gid_mappings().as_deref(),
-        ) {
-            (Some(uid_mappings), Some(gid_mappings)) => MountIdMapUsernsSource::Mappings {
-                uid_mappings: uid_mappings.to_vec(),
-                gid_mappings: gid_mappings.to_vec(),
-            },
-            (None, None) => MountIdMapUsernsSource::ContainerUserns,
-            _ => {
-                return Err(MountError::Custom(
-                    "mount uid/gid mappings must be specified together".to_string(),
-                ));
-            }
-        };
-        let msg = MountMsg {
-            source: source.to_path_buf(),
-            idmap: Some(MountIdMap {
-                userns_source,
-                apply_idmap_recursively: mount_option_config.apply_recursive_idmap,
-            }),
-            clone_mount_tree_recursively: is_recursive_bind(mount),
-        };
+        let msg = mount_fd_request(mount).map_err(|err| MountError::Other(err.into()))?;
         mount_channels.main.request_mount_fd(msg).map_err(|err| {
             tracing::error!("failed to request mount fd: {}", err);
             MountError::Other(err.into())
@@ -1440,6 +1417,7 @@ mod tests {
     use oci_spec::runtime::LinuxIdMappingBuilder;
 
     use super::*;
+    use crate::process::message::{MountIdMap, MountIdMapUsernsSource};
     use crate::syscall::test::{ArgName, FsconfigArgs, FsopenArgs, MountArgs, TestHelperSyscall};
 
     fn helper_syscall(m: &Mount) -> &TestHelperSyscall {

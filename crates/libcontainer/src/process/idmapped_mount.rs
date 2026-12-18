@@ -18,14 +18,15 @@ use nix::fcntl::OFlag;
 use nix::sched::CloneFlags;
 use nix::sys::wait::waitpid;
 use nix::unistd::{ForkResult, Pid, fork, pipe2, read, write};
-use oci_spec::runtime::{LinuxIdMapping, Spec};
+use oci_spec::runtime::{LinuxIdMapping, Mount as SpecMount, Spec};
 use pathrs::error::ErrorKind;
 use pathrs::flags::OpenFlags;
 use pathrs::procfs::{ProcfsBase, ProcfsHandle};
 
 use crate::container::mount_validation::is_idmap_requested;
 use crate::process::args::ContainerType;
-use crate::process::message::{MountIdMapUsernsSource, MountMsg};
+use crate::process::message::{MountIdMap, MountIdMapUsernsSource, MountMsg};
+use crate::rootfs::utils::{is_recursive_bind, parse_mount};
 use crate::syscall::syscall::SyscallType;
 use crate::syscall::{Syscall, SyscallError, linux};
 
@@ -39,6 +40,15 @@ pub enum IdmappedMountError {
     OpenHostProcfs(String),
     #[error("invalid idmapped mount request: {0}")]
     InvalidRequest(String),
+    #[error(
+        "mount fd request does not match the spec: expected {expected:?}, received {received:?}"
+    )]
+    RequestMismatch {
+        expected: Box<MountMsg>,
+        received: Box<MountMsg>,
+    },
+    #[error("unexpected mount fd request after all idmapped mounts in the spec: {received:?}")]
+    UnexpectedRequest { received: Box<MountMsg> },
     #[error("idmapped mounts require open_tree/mount_setattr support (Linux 5.12+)")]
     NotSupported(#[source] SyscallError),
     #[error("failed to attach id-mapping, the source filesystem may not support idmapped mounts")]
@@ -62,6 +72,34 @@ pub(crate) fn spec_has_idmapped_mounts(spec: &Spec) -> bool {
 pub(crate) fn mount_fd_service_required(container_type: ContainerType, spec: &Spec) -> bool {
     // Only an init container prepares the rootfs, so only it can ask for mount fds.
     matches!(container_type, ContainerType::InitContainer) && spec_has_idmapped_mounts(spec)
+}
+
+pub(crate) fn mount_fd_request(mount: &SpecMount) -> Result<MountMsg> {
+    let source = mount.source().as_ref().ok_or_else(|| {
+        IdmappedMountError::InvalidRequest("idmapped mount has no source".to_string())
+    })?;
+    let mount_options = parse_mount(mount).map_err(|err| {
+        IdmappedMountError::InvalidRequest(format!("invalid idmapped mount options: {err}"))
+    })?;
+    let uid_mappings = mount.uid_mappings().as_deref();
+    let gid_mappings = mount.gid_mappings().as_deref();
+    debug_assert_eq!(uid_mappings.is_some(), gid_mappings.is_some());
+    let userns_source = match uid_mappings.zip(gid_mappings) {
+        Some((uid_mappings, gid_mappings)) => MountIdMapUsernsSource::Mappings {
+            uid_mappings: uid_mappings.to_vec(),
+            gid_mappings: gid_mappings.to_vec(),
+        },
+        None => MountIdMapUsernsSource::ContainerUserns,
+    };
+
+    Ok(MountMsg {
+        source: source.to_path_buf(),
+        idmap: Some(MountIdMap {
+            userns_source,
+            apply_idmap_recursively: mount_options.apply_recursive_idmap,
+        }),
+        clone_mount_tree_recursively: is_recursive_bind(mount),
+    })
 }
 
 #[derive(Debug)]
