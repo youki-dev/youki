@@ -533,7 +533,7 @@ fn handle_mount_fd_request(
             Ok(())
         }
         Err(err) => {
-            if let Err(send_err) = init_sender.send_mount_fd_error(err.to_string()) {
+            if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
                 tracing::warn!(?send_err, "failed to send mount fd error to init");
             }
             Err(err.into())

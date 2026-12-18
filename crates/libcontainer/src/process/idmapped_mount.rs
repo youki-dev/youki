@@ -95,6 +95,11 @@ pub(crate) fn mount_fd_request(mount: &SpecMount) -> Result<MountMsg> {
     })
 }
 
+/// A thread, not a helper process: only the fs state and the mount namespace
+/// need to differ (unshare(CLONE_FS) + setns). Memory and the fd table stay
+/// shared, so the mount fd is handed over by moving the `OwnedFd`, errors stay
+/// typed, and dropping `request_tx` stops the worker. Because the fd table is
+/// shared, every fd opened here must be O_CLOEXEC.
 #[derive(Debug)]
 pub(crate) struct MountFdService {
     request_tx: mpsc::Sender<MountMsg>,
