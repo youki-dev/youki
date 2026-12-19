@@ -5,6 +5,7 @@ use oci_spec::runtime::LinuxCpu;
 use super::controller::Controller;
 use super::dbus_native::serialize::Variant;
 use crate::common::ControllerOpt;
+use crate::v2::convert_shares_to_cgroup2;
 
 pub const CPU_WEIGHT: &str = "CPUWeight";
 pub const CPU_QUOTA: &str = "CPUQuotaPerSecUSec";
@@ -90,37 +91,6 @@ impl Cpu {
     fn is_realtime_requested(cpu: &LinuxCpu) -> bool {
         cpu.realtime_period().is_some() || cpu.realtime_runtime().is_some()
     }
-}
-
-// Convert CPU shares (cgroup v1) into CPU weight (cgroup v2).
-// cgroup v1 shares span [2, 262_144] with a default of 1_024.
-// cgroup v2 weight spans [1, 10_000] with a default of 100.
-// A shares value of 0 keeps the field unset.
-// The quadratic fit matches runc's mapping and preserves the defaults.
-// For reference, see:
-// https://github.com/opencontainers/runc/releases/tag/v1.3.2
-// https://github.com/opencontainers/cgroups/pull/20
-pub fn convert_shares_to_cgroup2(shares: u64) -> u64 {
-    if shares == 0 {
-        return 0;
-    }
-
-    const MIN_SHARES: u64 = 2;
-    const MAX_SHARES: u64 = 262_144;
-    const MAX_WEIGHT: u64 = 10_000;
-
-    if shares <= MIN_SHARES {
-        return 1;
-    }
-
-    if shares >= MAX_SHARES {
-        return MAX_WEIGHT;
-    }
-
-    let log_shares = (shares as f64).log2();
-    let exponent = (log_shares * log_shares + 125.0 * log_shares) / 612.0 - 7.0 / 34.0;
-
-    (10f64.powf(exponent)).ceil() as u64
 }
 
 #[cfg(test)]
