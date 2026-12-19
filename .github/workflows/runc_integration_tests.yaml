@@ -31,7 +31,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.23.x'
+          go-version: '1.26.x'
           cache: true
 
       - name: Add the permission to run
@@ -39,7 +39,7 @@ jobs:
       - name: Setup Bats and bats libs
         uses: bats-core/bats-action@3.0.1
         with:
-          bats-version: 1.9.0
+          bats-version: 1.12.0
           support-install: false
           assert-install: false
           detik-install: false
