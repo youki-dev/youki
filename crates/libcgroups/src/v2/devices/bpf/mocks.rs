@@ -20,47 +20,47 @@ pub mod libc {
 #[cfg_attr(test, automock())]
 pub mod bpf_sys {
     use std::ffi::CStr;
+    use std::os::fd::{BorrowedFd, OwnedFd};
 
-    use crate::v2::devices::bpf::uapi::BpfInsn;
+    use errno::Errno;
+
+    use crate::v2::devices::bpf::uapi::{AttachType, BpfInsn, ProgType};
 
     pub fn bpf_prog_load(
-        _prog_type: u32,
+        _prog_type: ProgType,
         _license: &CStr,
-        _insns: *const BpfInsn,
-        _insns_cnt: usize,
-    ) -> ::std::os::raw::c_int {
+        _insns: &[BpfInsn],
+    ) -> Result<OwnedFd, Errno> {
         unimplemented!();
     }
 
-    pub fn bpf_prog_query(
-        _target_fd: ::std::os::raw::c_int,
-        _attach_type: u32,
+    pub fn bpf_prog_query<'a>(
+        _target_fd: BorrowedFd<'a>,
+        _attach_type: AttachType,
         _query_flags: u32,
-        _attach_flags: *mut u32,
-        _prog_ids: *mut u32,
-        _prog_cnt: *mut u32,
-    ) -> ::std::os::raw::c_int {
+        _prog_ids: &mut [u32],
+    ) -> Result<(u32, u32), (Errno, u32)> {
         unimplemented!();
     }
 
-    pub fn bpf_prog_get_fd_by_id(_id: u32) -> ::std::os::raw::c_int {
+    pub fn bpf_prog_get_fd_by_id(_id: u32) -> Result<OwnedFd, Errno> {
         unimplemented!();
     }
 
-    pub fn bpf_prog_detach2(
-        _prog_fd: ::std::os::raw::c_int,
-        _attachable_fd: ::std::os::raw::c_int,
-        _attach_type: u32,
-    ) -> ::std::os::raw::c_int {
+    pub fn bpf_prog_detach2<'a>(
+        _prog_fd: BorrowedFd<'a>,
+        _attachable_fd: BorrowedFd<'a>,
+        _attach_type: AttachType,
+    ) -> Result<(), Errno> {
         unimplemented!();
     }
 
-    pub fn bpf_prog_attach(
-        _prog_fd: ::std::os::raw::c_int,
-        _attachable_fd: ::std::os::raw::c_int,
-        _attach_type: u32,
-        _flags: ::std::os::raw::c_uint,
-    ) -> ::std::os::raw::c_int {
+    pub fn bpf_prog_attach<'a>(
+        _prog_fd: BorrowedFd<'a>,
+        _attachable_fd: BorrowedFd<'a>,
+        _attach_type: AttachType,
+        _flags: u32,
+    ) -> Result<(), Errno> {
         unimplemented!();
     }
 }

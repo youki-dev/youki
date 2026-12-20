@@ -1,16 +1,20 @@
 //! The `bpf(2)` commands the device controller uses, issued directly with `libc::syscall`.
 //!
 //! The kernel ABI types are declared in `uapi`, so no C library (libbpf) is built or linked.
-//! Each function follows the libbpf function of the same name: it returns a negative value and
-//! leaves `errno` set on failure.
+//! Each function issues the same command as the libbpf function of the same name, but returns a
+//! `Result`, with the new file descriptors as `OwnedFd`.
 
 use std::ffi::CStr;
 use std::mem;
-use std::os::raw::{c_int, c_uint};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::raw::c_int;
+
+use errno::{Errno, errno};
 
 use super::uapi::{
-    BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_LOAD, BPF_PROG_QUERY,
-    BpfInsn, ProgAttachAttr, ProgGetFdByIdAttr, ProgLoadAttr, ProgQueryAttr,
+    AttachType, BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_LOAD,
+    BPF_PROG_QUERY, BpfInsn, ProgAttachAttr, ProgGetFdByIdAttr, ProgLoadAttr, ProgQueryAttr,
+    ProgType,
 };
 
 /// Attempts at `BPF_PROG_LOAD` while the verifier answers `EAGAIN` (a signal was pending), as in
@@ -69,95 +73,95 @@ unsafe fn sys_bpf<T: Copy>(cmd: u32, attr: &mut T) -> c_int {
     }
 }
 
-/// Loads a program of `prog_type` from `insns_cnt` instructions; returns its file descriptor.
+/// The result of a command that returns 0 on success.
+fn check(ret: c_int) -> Result<(), Errno> {
+    if ret < 0 { Err(errno()) } else { Ok(()) }
+}
+
+/// The result of a command that returns a new file descriptor on success.
+fn new_fd(ret: c_int) -> Result<OwnedFd, Errno> {
+    if ret < 0 {
+        return Err(errno());
+    }
+    // SAFETY: the kernel returned a new file descriptor, which nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(ret) })
+}
+
+/// Loads a program of `prog_type` from `insns`.
 ///
 /// Unlike libbpf's `bpf_prog_load`, this:
 /// - takes no `bpf_prog_load_opts`: the other attr fields stay zero, so there is no verifier log;
 /// - doesn't raise `RLIMIT_MEMLOCK` (the caller does);
 /// - doesn't move the returned file descriptor above 2 (libbpf's `ensure_good_fd`).
-///
-/// # Safety
-/// `insns` must point to `insns_cnt` valid instructions.
-pub unsafe fn bpf_prog_load(
-    prog_type: u32,
+pub fn bpf_prog_load(
+    prog_type: ProgType,
     license: &CStr,
-    insns: *const BpfInsn,
-    insns_cnt: usize,
-) -> c_int {
-    let Ok(insns_cnt) = u32::try_from(insns_cnt) else {
-        errno::set_errno(errno::Errno(libc::E2BIG));
-        return -1;
-    };
+    insns: &[BpfInsn],
+) -> Result<OwnedFd, Errno> {
+    let insn_cnt = u32::try_from(insns.len()).map_err(|_| Errno(libc::E2BIG))?;
     let mut attr = ProgLoadAttr {
         prog_type,
-        insn_cnt: insns_cnt,
-        insns: insns as u64,
+        insn_cnt,
+        insns: insns.as_ptr() as u64,
         license: license.as_ptr() as u64,
     };
     for _ in 1..PROG_LOAD_ATTEMPTS {
-        // SAFETY: `insns` and `license` outlive the call (caller contract and borrow).
-        let fd = unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) };
-        if fd >= 0 || errno::errno().0 != libc::EAGAIN {
-            return fd;
+        // SAFETY: `insns` and `license` are borrowed for the duration of the call.
+        let ret = unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) };
+        if ret >= 0 || errno().0 != libc::EAGAIN {
+            return new_fd(ret);
         }
     }
     // SAFETY: as above.
-    unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) }
+    new_fd(unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) })
 }
 
-/// Lists the programs of `attach_type` attached to `target_fd`.
+/// Lists the IDs of the programs of `attach_type` attached to `target_fd` into `prog_ids`.
 ///
-/// On entry `*prog_cnt` is the capacity of `prog_ids`; on return it is the number of attached
-/// programs, also when the call fails with `ENOSPC` because the buffer is too small.
-///
-/// # Safety
-/// `prog_ids` must be valid for `*prog_cnt` writes; `attach_flags` and `prog_cnt` must be valid.
-pub unsafe fn bpf_prog_query(
-    target_fd: c_int,
-    attach_type: u32,
+/// Returns the number of attached programs and the attach flags. The error carries the number of
+/// attached programs too: with `ENOSPC` it is how many IDs `prog_ids` must hold.
+pub fn bpf_prog_query(
+    target_fd: BorrowedFd<'_>,
+    attach_type: AttachType,
     query_flags: u32,
-    attach_flags: *mut u32,
-    prog_ids: *mut u32,
-    prog_cnt: *mut u32,
-) -> c_int {
+    prog_ids: &mut [u32],
+) -> Result<(u32, u32), (Errno, u32)> {
     let mut attr = ProgQueryAttr {
-        target_fd: target_fd as u32,
+        target_fd: target_fd.as_raw_fd() as u32,
         attach_type,
         query_flags,
-        // SAFETY: `prog_cnt` is valid (caller contract).
-        prog_cnt: unsafe { *prog_cnt },
-        prog_ids: prog_ids as u64,
+        // The kernel writes at most this many IDs.
+        prog_cnt: u32::try_from(prog_ids.len()).unwrap_or(u32::MAX),
+        prog_ids: prog_ids.as_mut_ptr() as u64,
         ..ProgQueryAttr::default()
     };
-    // SAFETY: `prog_ids` is valid for the announced count (caller contract).
+    // SAFETY: `prog_ids` is mutably borrowed for the call and holds at least `prog_cnt` IDs.
     let ret = unsafe { sys_bpf(BPF_PROG_QUERY, &mut attr) };
-    // SAFETY: the kernel wrote back the count and flags; the out pointers are valid.
-    unsafe {
-        *prog_cnt = attr.prog_cnt;
-        *attach_flags = attr.attach_flags;
+    if ret < 0 {
+        return Err((errno(), attr.prog_cnt));
     }
-    ret
+    Ok((attr.prog_cnt, attr.attach_flags))
 }
 
 /// Opens a new file descriptor for the program with ID `id`.
-pub fn bpf_prog_get_fd_by_id(id: u32) -> c_int {
+pub fn bpf_prog_get_fd_by_id(id: u32) -> Result<OwnedFd, Errno> {
     let mut attr = ProgGetFdByIdAttr {
         prog_id: id,
         ..ProgGetFdByIdAttr::default()
     };
     // SAFETY: the command reads only the program ID.
-    unsafe { sys_bpf(BPF_PROG_GET_FD_BY_ID, &mut attr) }
+    new_fd(unsafe { sys_bpf(BPF_PROG_GET_FD_BY_ID, &mut attr) })
 }
 
 fn prog_attach_attr(
-    prog_fd: c_int,
-    attachable_fd: c_int,
-    attach_type: u32,
-    flags: c_uint,
+    prog_fd: BorrowedFd<'_>,
+    attachable_fd: BorrowedFd<'_>,
+    attach_type: AttachType,
+    flags: u32,
 ) -> ProgAttachAttr {
     ProgAttachAttr {
-        target_fd: attachable_fd as u32,
-        attach_bpf_fd: prog_fd as u32,
+        target_fd: attachable_fd.as_raw_fd() as u32,
+        attach_bpf_fd: prog_fd.as_raw_fd() as u32,
         attach_type,
         attach_flags: flags,
         replace_bpf_fd: 0,
@@ -165,30 +169,37 @@ fn prog_attach_attr(
 }
 
 /// Detaches program `prog_fd` of `attach_type` from `attachable_fd`.
-pub fn bpf_prog_detach2(prog_fd: c_int, attachable_fd: c_int, attach_type: u32) -> c_int {
+pub fn bpf_prog_detach2(
+    prog_fd: BorrowedFd<'_>,
+    attachable_fd: BorrowedFd<'_>,
+    attach_type: AttachType,
+) -> Result<(), Errno> {
     let mut attr = prog_attach_attr(prog_fd, attachable_fd, attach_type, 0);
     // SAFETY: the command reads only file descriptors and integers.
-    unsafe { sys_bpf(BPF_PROG_DETACH, &mut attr) }
+    check(unsafe { sys_bpf(BPF_PROG_DETACH, &mut attr) })
 }
 
 /// Attaches program `prog_fd` to `attachable_fd` as `attach_type`, with `flags`.
 ///
 /// The attachment is not tied to a file descriptor of this process (unlike a BPF link), so it
-/// stays after the runtime exits, as the device filter of a container must.
+/// stays after the runtime exits and after `prog_fd` is closed, as the device filter of a
+/// container must.
 pub fn bpf_prog_attach(
-    prog_fd: c_int,
-    attachable_fd: c_int,
-    attach_type: u32,
-    flags: c_uint,
-) -> c_int {
+    prog_fd: BorrowedFd<'_>,
+    attachable_fd: BorrowedFd<'_>,
+    attach_type: AttachType,
+    flags: u32,
+) -> Result<(), Errno> {
     let mut attr = prog_attach_attr(prog_fd, attachable_fd, attach_type, flags);
     // SAFETY: the command reads only file descriptors and integers.
-    unsafe { sys_bpf(BPF_PROG_ATTACH, &mut attr) }
+    check(unsafe { sys_bpf(BPF_PROG_ATTACH, &mut attr) })
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::fs::File;
+    use std::os::fd::{AsFd, IntoRawFd};
     use std::ptr;
     use std::rc::Rc;
 
@@ -202,8 +213,18 @@ mod tests {
     }
 
     fn fail(errno_value: c_int) -> c_int {
-        errno::set_errno(errno::Errno(errno_value));
+        errno::set_errno(Errno(errno_value));
         -1
+    }
+
+    /// A real file descriptor to stand for a bpf or cgroup one.
+    fn any_file() -> File {
+        File::open("/dev/null").expect("open /dev/null")
+    }
+
+    /// A new raw file descriptor for the fake kernel to return; the caller's `OwnedFd` closes it.
+    fn new_raw_fd() -> c_int {
+        any_file().into_raw_fd()
     }
 
     /// Reads the attr bytes back as the struct the command was sent with.
@@ -230,42 +251,20 @@ mod tests {
         let seen = Rc::new(RefCell::new(None));
         let sink = seen.clone();
         install(move |cmd, bytes| {
-            *sink.borrow_mut() = Some((cmd, decode::<ProgLoadAttr>(bytes)));
-            7
+            let raw = new_raw_fd();
+            *sink.borrow_mut() = Some((cmd, decode::<ProgLoadAttr>(bytes), raw));
+            raw
         });
 
-        let fd = unsafe {
-            bpf_prog_load(
-                BPF_PROG_TYPE_CGROUP_DEVICE,
-                license,
-                insns.as_ptr(),
-                insns.len(),
-            )
-        };
+        let fd = bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, license, &insns).expect("load");
 
-        assert_eq!(fd, 7);
-        let (cmd, attr) = seen.borrow().unwrap();
+        let (cmd, attr, raw) = seen.borrow().unwrap();
+        assert_eq!(fd.as_raw_fd(), raw);
         assert_eq!(cmd, BPF_PROG_LOAD);
         assert_eq!(attr.prog_type, BPF_PROG_TYPE_CGROUP_DEVICE);
         assert_eq!(attr.insn_cnt, 3);
         assert_eq!(attr.insns, insns.as_ptr() as u64);
         assert_eq!(attr.license, license.as_ptr() as u64);
-    }
-
-    #[test]
-    #[cfg(target_pointer_width = "64")]
-    fn prog_load_rejects_too_many_instructions() {
-        install(|_, _| panic!("must not reach the kernel"));
-        let fd = unsafe {
-            bpf_prog_load(
-                BPF_PROG_TYPE_CGROUP_DEVICE,
-                c"GPL",
-                ptr::null(),
-                u32::MAX as usize + 1,
-            )
-        };
-        assert_eq!(fd, -1);
-        assert_eq!(errno::errno().0, libc::E2BIG);
     }
 
     #[test]
@@ -277,13 +276,13 @@ mod tests {
             if counter.get() < 3 {
                 fail(libc::EAGAIN)
             } else {
-                9
+                new_raw_fd()
             }
         });
 
-        let fd = unsafe { bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", ptr::null(), 0) };
+        let fd = bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", &[]);
 
-        assert_eq!(fd, 9);
+        assert!(fd.is_ok());
         assert_eq!(calls.get(), 3);
     }
 
@@ -296,10 +295,9 @@ mod tests {
             fail(libc::EPERM)
         });
 
-        let fd = unsafe { bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", ptr::null(), 0) };
+        let err = bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", &[]).unwrap_err();
 
-        assert_eq!(fd, -1);
-        assert_eq!(errno::errno().0, libc::EPERM);
+        assert_eq!(err.0, libc::EPERM);
         assert_eq!(calls.get(), 1);
     }
 
@@ -312,10 +310,9 @@ mod tests {
             fail(libc::EAGAIN)
         });
 
-        let fd = unsafe { bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", ptr::null(), 0) };
+        let err = bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", &[]).unwrap_err();
 
-        assert_eq!(fd, -1);
-        assert_eq!(errno::errno().0, libc::EAGAIN);
+        assert_eq!(err.0, libc::EAGAIN);
         assert_eq!(calls.get(), PROG_LOAD_ATTEMPTS);
     }
 
@@ -328,27 +325,43 @@ mod tests {
                 .push((cmd, decode::<ProgAttachAttr>(bytes)));
             0
         });
+        let (prog, cgroup) = (any_file(), any_file());
+        let (prog_raw, cgroup_raw) = (prog.as_raw_fd() as u32, cgroup.as_raw_fd() as u32);
 
-        assert_eq!(
-            bpf_prog_attach(11, 12, BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI),
-            0
-        );
-        assert_eq!(bpf_prog_detach2(11, 12, BPF_CGROUP_DEVICE), 0);
+        bpf_prog_attach(
+            prog.as_fd(),
+            cgroup.as_fd(),
+            BPF_CGROUP_DEVICE,
+            BPF_F_ALLOW_MULTI,
+        )
+        .expect("attach");
+        bpf_prog_detach2(prog.as_fd(), cgroup.as_fd(), BPF_CGROUP_DEVICE).expect("detach");
 
         let seen = seen.borrow();
         let (cmd, attach) = seen[0];
         assert_eq!(cmd, BPF_PROG_ATTACH);
-        assert_eq!(attach.target_fd, 12);
-        assert_eq!(attach.attach_bpf_fd, 11);
+        assert_eq!(attach.target_fd, cgroup_raw);
+        assert_eq!(attach.attach_bpf_fd, prog_raw);
         assert_eq!(attach.attach_type, BPF_CGROUP_DEVICE);
         assert_eq!(attach.attach_flags, BPF_F_ALLOW_MULTI);
         assert_eq!(attach.replace_bpf_fd, 0);
         let (cmd, detach) = seen[1];
         assert_eq!(cmd, BPF_PROG_DETACH);
-        assert_eq!(detach.target_fd, 12);
-        assert_eq!(detach.attach_bpf_fd, 11);
+        assert_eq!(detach.target_fd, cgroup_raw);
+        assert_eq!(detach.attach_bpf_fd, prog_raw);
         assert_eq!(detach.attach_type, BPF_CGROUP_DEVICE);
         assert_eq!(detach.attach_flags, 0);
+    }
+
+    #[test]
+    fn attach_and_detach_return_the_errno() {
+        install(|_, _| fail(libc::EPERM));
+        let (prog, cgroup) = (any_file(), any_file());
+
+        let err = bpf_prog_attach(prog.as_fd(), cgroup.as_fd(), BPF_CGROUP_DEVICE, 0);
+        assert_eq!(err.unwrap_err().0, libc::EPERM);
+        let err = bpf_prog_detach2(prog.as_fd(), cgroup.as_fd(), BPF_CGROUP_DEVICE);
+        assert_eq!(err.unwrap_err().0, libc::EPERM);
     }
 
     #[test]
@@ -356,17 +369,26 @@ mod tests {
         let seen = Rc::new(RefCell::new(None));
         let sink = seen.clone();
         install(move |cmd, bytes| {
-            *sink.borrow_mut() = Some((cmd, decode::<ProgGetFdByIdAttr>(bytes)));
-            21
+            let raw = new_raw_fd();
+            *sink.borrow_mut() = Some((cmd, decode::<ProgGetFdByIdAttr>(bytes), raw));
+            raw
         });
 
-        assert_eq!(bpf_prog_get_fd_by_id(42), 21);
+        let fd = bpf_prog_get_fd_by_id(42).expect("get fd");
 
-        let (cmd, attr) = seen.borrow().unwrap();
+        let (cmd, attr, raw) = seen.borrow().unwrap();
+        assert_eq!(fd.as_raw_fd(), raw);
         assert_eq!(cmd, BPF_PROG_GET_FD_BY_ID);
         assert_eq!(attr.prog_id, 42);
         assert_eq!(attr.next_id, 0);
         assert_eq!(attr.open_flags, 0);
+    }
+
+    #[test]
+    fn get_fd_by_id_returns_the_errno() {
+        install(|_, _| fail(libc::ENOENT));
+
+        assert_eq!(bpf_prog_get_fd_by_id(42).unwrap_err().0, libc::ENOENT);
     }
 
     #[test]
@@ -376,6 +398,11 @@ mod tests {
         install(move |cmd, bytes| {
             let mut attr = decode::<ProgQueryAttr>(bytes);
             *sink.borrow_mut() = Some((cmd, attr));
+            // SAFETY: the caller's `prog_ids` holds `prog_cnt` IDs.
+            let ids = unsafe {
+                std::slice::from_raw_parts_mut(attr.prog_ids as *mut u32, attr.prog_cnt as usize)
+            };
+            ids[..2].copy_from_slice(&[7, 8]);
             attr.prog_cnt = 2;
             attr.attach_flags = BPF_F_ALLOW_MULTI;
             // Recent kernels also write back `revision`, which the struct must cover.
@@ -383,31 +410,20 @@ mod tests {
             encode(&attr, bytes);
             0
         });
+        let cgroup = any_file();
         let mut ids = [0_u32; 4];
-        let mut cnt = ids.len() as u32;
-        let mut flags = 0_u32;
 
-        let ret = unsafe {
-            bpf_prog_query(
-                5,
-                BPF_CGROUP_DEVICE,
-                0,
-                &mut flags,
-                ids.as_mut_ptr(),
-                &mut cnt,
-            )
-        };
+        let ret = bpf_prog_query(cgroup.as_fd(), BPF_CGROUP_DEVICE, 0, &mut ids);
 
-        assert_eq!(ret, 0);
+        assert_eq!(ret, Ok((2, BPF_F_ALLOW_MULTI)));
+        assert_eq!(ids, [7, 8, 0, 0]);
         let (cmd, attr) = seen.borrow().unwrap();
         assert_eq!(cmd, BPF_PROG_QUERY);
-        assert_eq!(attr.target_fd, 5);
+        assert_eq!(attr.target_fd, cgroup.as_raw_fd() as u32);
         assert_eq!(attr.attach_type, BPF_CGROUP_DEVICE);
         assert_eq!(attr.query_flags, 0);
         assert_eq!(attr.prog_cnt, 4);
         assert_eq!(attr.prog_ids, ids.as_ptr() as u64);
-        assert_eq!(cnt, 2);
-        assert_eq!(flags, BPF_F_ALLOW_MULTI);
     }
 
     #[test]
@@ -420,25 +436,12 @@ mod tests {
             encode(&attr, bytes);
             fail(libc::ENOSPC)
         });
+        let cgroup = any_file();
         let mut ids = [0_u32; 1];
-        let mut cnt = 1_u32;
-        let mut flags = 0_u32;
 
-        let ret = unsafe {
-            bpf_prog_query(
-                5,
-                BPF_CGROUP_DEVICE,
-                0,
-                &mut flags,
-                ids.as_mut_ptr(),
-                &mut cnt,
-            )
-        };
+        let ret = bpf_prog_query(cgroup.as_fd(), BPF_CGROUP_DEVICE, 0, &mut ids);
 
-        assert_eq!(ret, -1);
-        assert_eq!(errno::errno().0, libc::ENOSPC);
-        assert_eq!(cnt, 70);
-        assert_eq!(flags, BPF_F_ALLOW_MULTI);
+        assert_eq!(ret, Err((Errno(libc::ENOSPC), 70)));
     }
 
     #[test]

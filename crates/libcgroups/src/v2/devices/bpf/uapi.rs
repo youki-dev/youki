@@ -27,11 +27,22 @@ pub const BPF_PROG_DETACH: u32 = 9;
 pub const BPF_PROG_GET_FD_BY_ID: u32 = 13;
 pub const BPF_PROG_QUERY: u32 = 16;
 
-// `enum bpf_prog_type`
-pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+/// A value of `enum bpf_prog_type`.
+///
+/// A newtype rather than a Rust enum, because the kernel accepts any value and keeps adding new
+/// ones.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgType(pub u32);
 
-// `enum bpf_attach_type`
-pub const BPF_CGROUP_DEVICE: u32 = 6;
+pub const BPF_PROG_TYPE_CGROUP_DEVICE: ProgType = ProgType(15);
+
+/// A value of `enum bpf_attach_type` (a newtype for the same reason as `ProgType`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttachType(pub u32);
+
+pub const BPF_CGROUP_DEVICE: AttachType = AttachType(6);
 
 /// Allows several programs on one cgroup (`BPF_F_ALLOW_MULTI`).
 pub const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
@@ -57,7 +68,7 @@ pub struct BpfInsn {
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProgLoadAttr {
-    pub prog_type: u32,
+    pub prog_type: ProgType,
     pub insn_cnt: u32,
     /// `__aligned_u64 insns`
     pub insns: u64,
@@ -71,7 +82,7 @@ pub struct ProgLoadAttr {
 pub struct ProgAttachAttr {
     pub target_fd: u32,
     pub attach_bpf_fd: u32,
-    pub attach_type: u32,
+    pub attach_type: AttachType,
     pub attach_flags: u32,
     pub replace_bpf_fd: u32,
 }
@@ -81,7 +92,7 @@ pub struct ProgAttachAttr {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProgQueryAttr {
     pub target_fd: u32,
-    pub attach_type: u32,
+    pub attach_type: AttachType,
     pub query_flags: u32,
     pub attach_flags: u32,
     /// `__aligned_u64 prog_ids`
@@ -109,6 +120,9 @@ pub struct ProgGetFdByIdAttr {
 }
 
 const _: () = {
+    assert!(size_of::<ProgType>() == 4);
+    assert!(size_of::<AttachType>() == 4);
+
     assert!(size_of::<BpfInsn>() == 8);
     assert!(offset_of!(BpfInsn, code) == 0);
     assert!(offset_of!(BpfInsn, regs) == 1);
