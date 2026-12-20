@@ -10,7 +10,7 @@
 //! `prog_cnt`. `ProgQueryAttr` still declares those, so that it ends at
 //! `offsetofend(union bpf_attr, query)` and covers `revision`, which the kernel writes back.
 //!
-//! `bpf_sys` passes each struct to the kernel as it is, with its own size as the attr size, as
+//! `sys` passes each struct to the kernel as it is, with its own size as the attr size, as
 //! libbpf passes `offsetofend(union bpf_attr, <last field>)`. The kernel reads every byte, so the
 //! structs have no implicit padding, and it writes results back only within the size it is given
 //! (`BPF_PROG_LOAD` writes `log_true_size` only if the size covers it).

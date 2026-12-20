@@ -1,3 +1,12 @@
+// Compiled in tests too (the raw syscall is swappable there); this module's tests use the mocks.
+#[cfg_attr(test, allow(dead_code))]
+mod sys;
+pub(super) mod uapi;
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub mod mocks;
+
 #[derive(Clone)]
 pub struct ProgramInfo {
     pub id: u32,
@@ -22,22 +31,21 @@ pub mod prog {
     use libc::{ENOSPC, RLIMIT_MEMLOCK, rlimit};
 
     use super::ProgramInfo;
-    // TODO: consider use of #[mockall_double]
-    #[cfg(not(test))]
-    use crate::v2::devices::bpf_sys::{
-        bpf_prog_attach, bpf_prog_detach2, bpf_prog_get_fd_by_id, bpf_prog_load, bpf_prog_query,
-    };
-    use crate::v2::devices::bpf_uapi::{
-        BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI, BPF_PROG_TYPE_CGROUP_DEVICE, BpfInsn,
-    };
-    #[cfg(test)]
-    use crate::v2::devices::mocks::mock_bpf_sys::{
-        bpf_prog_attach, bpf_prog_detach2, bpf_prog_get_fd_by_id, bpf_prog_load, bpf_prog_query,
-    };
     // mocks
     // TODO: consider use of #[mockall_double]
     #[cfg(test)]
-    use crate::v2::devices::mocks::mock_libc::setrlimit;
+    use crate::v2::devices::bpf::mocks::mock_bpf_sys::{
+        bpf_prog_attach, bpf_prog_detach2, bpf_prog_get_fd_by_id, bpf_prog_load, bpf_prog_query,
+    };
+    #[cfg(test)]
+    use crate::v2::devices::bpf::mocks::mock_libc::setrlimit;
+    #[cfg(not(test))]
+    use crate::v2::devices::bpf::sys::{
+        bpf_prog_attach, bpf_prog_detach2, bpf_prog_get_fd_by_id, bpf_prog_load, bpf_prog_query,
+    };
+    use crate::v2::devices::bpf::uapi::{
+        BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI, BPF_PROG_TYPE_CGROUP_DEVICE, BpfInsn,
+    };
 
     pub fn load(license: &str, insns: &[u8]) -> Result<RawFd, super::BpfError> {
         let insns_cnt = insns.len() / std::mem::size_of::<BpfInsn>();
@@ -149,7 +157,7 @@ mod tests {
     use serial_test::serial;
 
     use super::prog;
-    use crate::v2::devices::mocks::{mock_bpf_sys, mock_libc};
+    use crate::v2::devices::bpf::mocks::{mock_bpf_sys, mock_libc};
 
     #[test]
     #[serial(bpf_sys)] // mock contexts are shared

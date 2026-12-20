@@ -1,6 +1,6 @@
 //! The `bpf(2)` commands the device controller uses, issued directly with `libc::syscall`.
 //!
-//! The kernel ABI types are declared in `bpf_uapi`, so no C library (libbpf) is built or linked.
+//! The kernel ABI types are declared in `uapi`, so no C library (libbpf) is built or linked.
 //! Each function follows the libbpf function of the same name: it returns a negative value and
 //! leaves `errno` set on failure.
 
@@ -8,7 +8,7 @@ use std::ffi::CStr;
 use std::mem;
 use std::os::raw::{c_int, c_uint};
 
-use super::bpf_uapi::{
+use super::uapi::{
     BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_LOAD, BPF_PROG_QUERY,
     BpfInsn, ProgAttachAttr, ProgGetFdByIdAttr, ProgLoadAttr, ProgQueryAttr,
 };
@@ -54,7 +54,7 @@ unsafe fn raw_bpf(cmd: u32, attr: *mut u8, size: usize) -> c_int {
 /// writes its results straight into `attr`.
 ///
 /// # Safety
-/// `T` must be the `bpf_uapi` attr struct for `cmd`: a `repr(C)` struct of plain integers with no
+/// `T` must be the `uapi` attr struct for `cmd`: a `repr(C)` struct of plain integers with no
 /// implicit padding (the kernel reads every byte), covering every field the kernel writes back for
 /// the command. Every pointer stored in `attr` must be valid for the command for the duration of
 /// the call.
@@ -193,7 +193,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::v2::devices::bpf_uapi::{
+    use crate::v2::devices::bpf::uapi::{
         BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI, BPF_PROG_TYPE_CGROUP_DEVICE,
     };
 

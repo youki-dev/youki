@@ -21,7 +21,7 @@ pub mod libc {
 pub mod bpf_sys {
     use std::ffi::CStr;
 
-    use crate::v2::devices::bpf_uapi::BpfInsn;
+    use crate::v2::devices::bpf::uapi::BpfInsn;
 
     pub fn bpf_prog_load(
         _prog_type: u32,

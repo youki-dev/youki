@@ -2,7 +2,7 @@ use oci_spec::runtime::*;
 use rbpf::disassembler::disassemble;
 use rbpf::insn_builder::{Arch as RbpfArch, *};
 
-use crate::v2::devices::bpf_uapi::{
+use crate::v2::devices::bpf::uapi::{
     BPF_DEVCG_ACC_MKNOD, BPF_DEVCG_ACC_READ, BPF_DEVCG_ACC_WRITE, BPF_DEVCG_DEV_BLOCK,
     BPF_DEVCG_DEV_CHAR,
 };
