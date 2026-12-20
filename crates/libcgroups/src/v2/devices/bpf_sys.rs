@@ -9,8 +9,8 @@ use std::mem;
 use std::os::raw::{c_int, c_uint};
 
 use super::bpf_uapi::{
-    ATTR_BUF_SIZE, AttrBuf, BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_LOAD,
-    BPF_PROG_QUERY, BpfInsn, ProgAttachAttr, ProgGetFdByIdAttr, ProgLoadAttr, ProgQueryAttr,
+    BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_LOAD, BPF_PROG_QUERY,
+    BpfInsn, ProgAttachAttr, ProgGetFdByIdAttr, ProgLoadAttr, ProgQueryAttr,
 };
 
 /// Attempts at `BPF_PROG_LOAD` while the verifier answers `EAGAIN` (a signal was pending), as in
@@ -50,40 +50,31 @@ unsafe fn raw_bpf(cmd: u32, attr: *mut u8, size: usize) -> c_int {
     })
 }
 
-/// Issues `cmd` from a zeroed `ATTR_BUF_SIZE` buffer holding `attr` at its start, then copies the
-/// struct's part of the buffer back into `attr`.
-///
-/// The kernel writes results back through the pointer whatever size it is given (see
-/// `bpf_uapi`), so the buffer, not the caller's struct, is what it gets to write into.
+/// Issues `cmd` with `attr` as the attribute, sized `size_of::<T>()`, so the kernel reads it and
+/// writes its results straight into `attr`.
 ///
 /// # Safety
-/// `T` must be a `repr(C)` struct of plain integers, and every pointer stored in `attr` must be
-/// valid for the command for the duration of the call.
+/// `T` must be the `bpf_uapi` attr struct for `cmd`: a `repr(C)` struct of plain integers with no
+/// implicit padding (the kernel reads every byte), covering every field the kernel writes back for
+/// the command. Every pointer stored in `attr` must be valid for the command for the duration of
+/// the call.
 unsafe fn sys_bpf<T: Copy>(cmd: u32, attr: &mut T) -> c_int {
-    const { assert!(mem::size_of::<T>() <= ATTR_BUF_SIZE) };
-    let mut buf = AttrBuf([0; ATTR_BUF_SIZE]);
-    // SAFETY: `T` fits in the buffer (asserted above), which is zeroed and 8-byte aligned.
+    // SAFETY: the caller guarantees `T` and the pointers inside it.
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(attr).cast::<u8>(),
-            buf.0.as_mut_ptr(),
-            mem::size_of::<T>(),
-        );
-    }
-    // SAFETY: `buf` is `ATTR_BUF_SIZE` bytes; the caller guarantees the pointers inside it.
-    let ret = unsafe { raw_bpf(cmd, buf.0.as_mut_ptr(), ATTR_BUF_SIZE) };
-    // SAFETY: as above; the kernel's results for the fields of `T` are plain integers.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            buf.0.as_ptr(),
+        raw_bpf(
+            cmd,
             std::ptr::from_mut(attr).cast::<u8>(),
             mem::size_of::<T>(),
-        );
+        )
     }
-    ret
 }
 
 /// Loads a program of `prog_type` from `insns_cnt` instructions; returns its file descriptor.
+///
+/// Unlike libbpf's `bpf_prog_load`, this:
+/// - takes no `bpf_prog_load_opts`: the other attr fields stay zero, so there is no verifier log;
+/// - doesn't raise `RLIMIT_MEMLOCK` (the caller does);
+/// - doesn't move the returned file descriptor above 2 (libbpf's `ensure_good_fd`).
 ///
 /// # Safety
 /// `insns` must point to `insns_cnt` valid instructions.
@@ -202,7 +193,9 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::v2::devices::bpf_uapi::{BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI};
+    use crate::v2::devices::bpf_uapi::{
+        BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI, BPF_PROG_TYPE_CGROUP_DEVICE,
+    };
 
     fn install(hook: impl FnMut(u32, &mut [u8]) -> c_int + 'static) {
         SYSCALL_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
@@ -217,10 +210,9 @@ mod tests {
     fn decode<T: Copy>(bytes: &[u8]) -> T {
         assert_eq!(
             bytes.len(),
-            ATTR_BUF_SIZE,
-            "the kernel is given the full buffer"
+            mem::size_of::<T>(),
+            "the kernel is given the struct's size"
         );
-        assert!(bytes[mem::size_of::<T>()..].iter().all(|b| *b == 0));
         // SAFETY: the length was checked; the structs are plain integers.
         unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }
     }
@@ -242,12 +234,19 @@ mod tests {
             7
         });
 
-        let fd = unsafe { bpf_prog_load(15, license, insns.as_ptr(), insns.len()) };
+        let fd = unsafe {
+            bpf_prog_load(
+                BPF_PROG_TYPE_CGROUP_DEVICE,
+                license,
+                insns.as_ptr(),
+                insns.len(),
+            )
+        };
 
         assert_eq!(fd, 7);
         let (cmd, attr) = seen.borrow().unwrap();
         assert_eq!(cmd, BPF_PROG_LOAD);
-        assert_eq!(attr.prog_type, 15);
+        assert_eq!(attr.prog_type, BPF_PROG_TYPE_CGROUP_DEVICE);
         assert_eq!(attr.insn_cnt, 3);
         assert_eq!(attr.insns, insns.as_ptr() as u64);
         assert_eq!(attr.license, license.as_ptr() as u64);
@@ -257,7 +256,14 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn prog_load_rejects_too_many_instructions() {
         install(|_, _| panic!("must not reach the kernel"));
-        let fd = unsafe { bpf_prog_load(15, c"GPL", ptr::null(), u32::MAX as usize + 1) };
+        let fd = unsafe {
+            bpf_prog_load(
+                BPF_PROG_TYPE_CGROUP_DEVICE,
+                c"GPL",
+                ptr::null(),
+                u32::MAX as usize + 1,
+            )
+        };
         assert_eq!(fd, -1);
         assert_eq!(errno::errno().0, libc::E2BIG);
     }
@@ -275,7 +281,7 @@ mod tests {
             }
         });
 
-        let fd = unsafe { bpf_prog_load(15, c"GPL", ptr::null(), 0) };
+        let fd = unsafe { bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", ptr::null(), 0) };
 
         assert_eq!(fd, 9);
         assert_eq!(calls.get(), 3);
@@ -290,7 +296,7 @@ mod tests {
             fail(libc::EPERM)
         });
 
-        let fd = unsafe { bpf_prog_load(15, c"GPL", ptr::null(), 0) };
+        let fd = unsafe { bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", ptr::null(), 0) };
 
         assert_eq!(fd, -1);
         assert_eq!(errno::errno().0, libc::EPERM);
@@ -306,7 +312,7 @@ mod tests {
             fail(libc::EAGAIN)
         });
 
-        let fd = unsafe { bpf_prog_load(15, c"GPL", ptr::null(), 0) };
+        let fd = unsafe { bpf_prog_load(BPF_PROG_TYPE_CGROUP_DEVICE, c"GPL", ptr::null(), 0) };
 
         assert_eq!(fd, -1);
         assert_eq!(errno::errno().0, libc::EAGAIN);
@@ -372,9 +378,9 @@ mod tests {
             *sink.borrow_mut() = Some((cmd, attr));
             attr.prog_cnt = 2;
             attr.attach_flags = BPF_F_ALLOW_MULTI;
+            // Recent kernels also write back `revision`, which the struct must cover.
+            attr.revision = 7;
             encode(&attr, bytes);
-            // Recent kernels also store `revision` at offset 56.
-            bytes[56..64].copy_from_slice(&7_u64.to_ne_bytes());
             0
         });
         let mut ids = [0_u32; 4];
@@ -410,8 +416,8 @@ mod tests {
             let mut attr = decode::<ProgQueryAttr>(bytes);
             attr.prog_cnt = 70;
             attr.attach_flags = BPF_F_ALLOW_MULTI;
+            attr.revision = 7;
             encode(&attr, bytes);
-            bytes[56..64].copy_from_slice(&7_u64.to_ne_bytes());
             fail(libc::ENOSPC)
         });
         let mut ids = [0_u32; 1];
@@ -436,27 +442,19 @@ mod tests {
     }
 
     #[test]
-    fn kernel_writes_never_leave_the_buffer() {
-        // The fake kernel scribbles over everything it is given; the bytes next to the
-        // caller's struct must survive, and only the struct's own fields are read back.
-        #[repr(C)]
-        struct Guarded {
-            attr: ProgQueryAttr,
-            guard: [u8; 64],
-        }
+    fn kernel_writes_land_in_the_attr() {
+        // The fake kernel fills everything it is given: exactly the struct, which it can write.
         install(|_, bytes| {
+            assert_eq!(bytes.len(), mem::size_of::<ProgQueryAttr>());
             bytes.fill(0xFF);
             0
         });
-        let mut guarded = Guarded {
-            attr: ProgQueryAttr::default(),
-            guard: [0xA5; 64],
-        };
+        let mut attr = ProgQueryAttr::default();
 
-        let ret = unsafe { sys_bpf(BPF_PROG_QUERY, &mut guarded.attr) };
+        let ret = unsafe { sys_bpf(BPF_PROG_QUERY, &mut attr) };
 
         assert_eq!(ret, 0);
-        assert_eq!(guarded.guard, [0xA5; 64]);
-        assert_eq!(guarded.attr.revision, u64::MAX);
+        assert_eq!(attr.prog_cnt, u32::MAX);
+        assert_eq!(attr.revision, u64::MAX);
     }
 }

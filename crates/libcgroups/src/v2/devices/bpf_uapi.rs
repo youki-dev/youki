@@ -1,27 +1,24 @@
 //! The part of the kernel's `bpf(2)` ABI that the device controller uses.
 //!
-//! Values and layouts are copied from `include/uapi/linux/bpf.h`. Only the leading fields of each
-//! command's `union bpf_attr` member that this crate uses are declared, and the `const`
-//! assertions pin every field to its kernel offset.
+//! Values and layouts are copied from `include/uapi/linux/bpf.h` as of libbpf v1.7.0 (the libbpf
+//! that `libbpf-sys` bundled before this module replaced it), and the `const` assertions pin every
+//! field to its kernel offset.
 //!
-//! The structs are not passed to the kernel as they are: the kernel writes some results back
-//! through the user pointer whatever size it was given (`BPF_PROG_QUERY` stores `revision` at
-//! offset 56 on recent kernels, and later kernels may add more), so a struct sized to the fields
-//! set here would be overrun. `bpf_sys` copies each struct into a zeroed `ATTR_BUF_SIZE` buffer
-//! and passes that size, as libbpf does with a full `union bpf_attr`. A size above the kernel's
-//! own union is fine as long as the tail is zero.
+//! Each struct is the leading part of one command's member of `union bpf_attr`. It holds the fields
+//! this crate sets or reads, and any earlier fields needed to reach them. A few are never set and
+//! stay zero: `replace_bpf_fd`, `next_id` and `open_flags`, and the fields of `ProgQueryAttr` after
+//! `prog_cnt`. `ProgQueryAttr` still declares those, so that it ends at
+//! `offsetofend(union bpf_attr, query)` and covers `revision`, which the kernel writes back.
+//!
+//! `bpf_sys` passes each struct to the kernel as it is, with its own size as the attr size, as
+//! libbpf passes `offsetofend(union bpf_attr, <last field>)`. The kernel reads every byte, so the
+//! structs have no implicit padding, and it writes results back only within the size it is given
+//! (`BPF_PROG_LOAD` writes `log_true_size` only if the size covers it).
+//!
 //! Defining these here keeps the crate free of a bindings dependency (the generated ones need a
 //! newer Rust than libcgroups supports).
 
-use std::mem::{align_of, offset_of, size_of};
-
-/// Size of the buffer every command is issued from. Larger than today's `union bpf_attr`
-/// (about 150 bytes); the kernel only needs the part beyond its own union to be zero.
-pub const ATTR_BUF_SIZE: usize = 256;
-
-/// A zeroed, 8-byte aligned attribute buffer, large enough for any command.
-#[repr(C, align(8))]
-pub struct AttrBuf(pub [u8; ATTR_BUF_SIZE]);
+use std::mem::{offset_of, size_of};
 
 // `enum bpf_cmd`
 pub const BPF_PROG_LOAD: u32 = 5;
@@ -98,7 +95,7 @@ pub struct ProgQueryAttr {
     pub link_ids: u64,
     /// `__aligned_u64 link_attach_flags`; kept zero.
     pub link_attach_flags: u64,
-    /// `__u64 revision`, written by the kernel since Linux 6.15.
+    /// `__u64 revision`, written back by the kernel for cgroup queries since Linux 6.17.
     pub revision: u64,
 }
 
@@ -142,13 +139,6 @@ const _: () = {
     assert!(offset_of!(ProgQueryAttr, link_ids) == 40);
     assert!(offset_of!(ProgQueryAttr, link_attach_flags) == 48);
     assert!(offset_of!(ProgQueryAttr, revision) == 56);
-
-    assert!(size_of::<AttrBuf>() == ATTR_BUF_SIZE);
-    assert!(align_of::<AttrBuf>() == 8);
-    assert!(size_of::<ProgLoadAttr>() <= ATTR_BUF_SIZE);
-    assert!(size_of::<ProgAttachAttr>() <= ATTR_BUF_SIZE);
-    assert!(size_of::<ProgQueryAttr>() <= ATTR_BUF_SIZE);
-    assert!(size_of::<ProgGetFdByIdAttr>() <= ATTR_BUF_SIZE);
 
     assert!(size_of::<ProgGetFdByIdAttr>() == 12);
     assert!(offset_of!(ProgGetFdByIdAttr, prog_id) == 0);
