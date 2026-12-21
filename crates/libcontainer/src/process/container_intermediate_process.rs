@@ -265,6 +265,35 @@ pub fn container_intermediate_process(
     Ok(())
 }
 
+// An unprivileged parent needs a dumpable child to write its ID maps or time
+// offsets. Preserve the state the init process should inherit after the write.
+fn with_dumpable(f: impl FnOnce() -> Result<()>) -> Result<()> {
+    let was_dumpable = prctl::get_dumpable().map_err(|e| {
+        IntermediateProcessError::Other(format!(
+            "failed to get dumpable state: {}",
+            nix::errno::Errno::from_raw(e)
+        ))
+    })?;
+    if was_dumpable {
+        return f();
+    }
+
+    prctl::set_dumpable(true).map_err(|e| {
+        IntermediateProcessError::Other(format!(
+            "failed to enable dumpable: {}",
+            nix::errno::Errno::from_raw(e)
+        ))
+    })?;
+    let result = f();
+    prctl::set_dumpable(false).map_err(|e| {
+        IntermediateProcessError::Other(format!(
+            "failed to restore dumpable state: {}",
+            nix::errno::Errno::from_raw(e)
+        ))
+    })?;
+    result
+}
+
 fn setup_userns(
     namespaces: &Namespaces,
     user_namespace: &LinuxNamespace,
@@ -277,59 +306,29 @@ fn setup_userns(
     }
 
     tracing::debug!("creating new user namespace");
-    // child needs to be dumpable, otherwise the non root parent is not
-    // allowed to write the uid/gid maps
-    prctl::set_dumpable(true).map_err(|e| {
-        IntermediateProcessError::Other(format!(
-            "error in setting dumpable to true : {}",
-            nix::errno::Errno::from_raw(e)
-        ))
-    })?;
-    sender.identifier_mapping_request().map_err(|err| {
-        tracing::error!("failed to send id mapping request: {}", err);
-        err
-    })?;
-    receiver.wait_for_mapping_ack().map_err(|err| {
-        tracing::error!("failed to receive id mapping ack: {}", err);
-        err
-    })?;
-    prctl::set_dumpable(false).map_err(|e| {
-        IntermediateProcessError::Other(format!(
-            "error in setting dumplable to false : {}",
-            nix::errno::Errno::from_raw(e)
-        ))
-    })?;
-    Ok(())
+    with_dumpable(|| {
+        sender.identifier_mapping_request().inspect_err(|err| {
+            tracing::error!("failed to send id mapping request: {}", err);
+        })?;
+        receiver.wait_for_mapping_ack().inspect_err(|err| {
+            tracing::error!("failed to receive id mapping ack: {}", err);
+        })?;
+        Ok(())
+    })
 }
 
 fn setup_time_offsets(sender: &mut MainSender, receiver: &mut IntermediateReceiver) -> Result<()> {
     tracing::debug!("requesting parent to write time namespace offsets");
 
-    prctl::set_dumpable(true).map_err(|e| {
-        IntermediateProcessError::Other(format!(
-            "error in setting dumpable to true for time offsets: {}",
-            nix::errno::Errno::from_raw(e)
-        ))
-    })?;
-
-    sender.time_offset_request().map_err(|err| {
-        tracing::error!("failed to send time offset request: {}", err);
-        err
-    })?;
-
-    receiver.wait_for_time_offsets_ack().map_err(|err| {
-        tracing::error!("failed to receive time offsets ack: {}", err);
-        err
-    })?;
-
-    prctl::set_dumpable(false).map_err(|e| {
-        IntermediateProcessError::Other(format!(
-            "error in setting dumpable to false after time offsets: {}",
-            nix::errno::Errno::from_raw(e)
-        ))
-    })?;
-
-    Ok(())
+    with_dumpable(|| {
+        sender.time_offset_request().inspect_err(|err| {
+            tracing::error!("failed to send time offset request: {}", err);
+        })?;
+        receiver.wait_for_time_offsets_ack().inspect_err(|err| {
+            tracing::error!("failed to receive time offsets ack: {}", err);
+        })?;
+        Ok(())
+    })
 }
 
 // like runc, a rootless container may be left in its parent cgroup on a
@@ -393,6 +392,23 @@ mod tests {
     use procfs::process::Process;
 
     use super::*;
+
+    #[test]
+    fn restores_non_dumpable_on_error() -> Result<()> {
+        crate::test_utils::test_in_child_process(|| {
+            prctl::set_dumpable(false).unwrap();
+            let result = with_dumpable(|| {
+                assert!(prctl::get_dumpable().unwrap());
+                Err(IntermediateProcessError::Other("request failed".into()))
+            });
+            assert!(
+                matches!(result, Err(IntermediateProcessError::Other(msg)) if msg == "request failed")
+            );
+            assert!(!prctl::get_dumpable().unwrap());
+            Ok(())
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn permission_fallback_needs_rootless_and_nothing_asked() -> Result<()> {
