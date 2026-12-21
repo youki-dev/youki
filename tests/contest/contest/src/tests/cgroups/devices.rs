@@ -100,6 +100,57 @@ fn test_device_allow_then_deny_write() -> TestResult {
     run_device_test("devices_allow_then_deny_write", rules, nodes)
 }
 
+fn test_device_allow_deny_allow_same_access() -> TestResult {
+    let rules = vec![
+        test_result!(device_rule(false, None, None, None, "rwm")),
+        test_result!(device_rule(
+            true,
+            Some(LinuxDeviceType::B),
+            Some(8),
+            Some(0),
+            "rw"
+        )),
+        test_result!(device_rule(
+            false,
+            Some(LinuxDeviceType::B),
+            Some(8),
+            Some(0),
+            "w"
+        )),
+        test_result!(device_rule(
+            true,
+            Some(LinuxDeviceType::B),
+            Some(8),
+            Some(0),
+            "w"
+        )),
+    ];
+    let nodes = vec![test_result!(block_node(8, 0))];
+    run_device_test("devices_allow_deny_allow_same_access", rules, nodes)
+}
+
+fn test_device_split_allow() -> TestResult {
+    let rules = vec![
+        test_result!(device_rule(false, None, None, None, "rwm")),
+        test_result!(device_rule(
+            true,
+            Some(LinuxDeviceType::B),
+            Some(8),
+            Some(0),
+            "r"
+        )),
+        test_result!(device_rule(
+            true,
+            Some(LinuxDeviceType::B),
+            Some(8),
+            Some(0),
+            "w"
+        )),
+    ];
+    let nodes = vec![test_result!(block_node(8, 0))];
+    run_device_test("devices_split_allow", rules, nodes)
+}
+
 fn can_run() -> bool {
     nix::unistd::geteuid().is_root() && is_cgroup_v2()
 }
@@ -126,11 +177,23 @@ pub fn get_test_group() -> TestGroup {
         Box::new(can_run),
         Box::new(test_device_allow_then_deny_write),
     );
+    let allow_deny_allow_same_access = ConditionalTest::new(
+        "device_allow_deny_allow_same_access",
+        Box::new(can_run),
+        Box::new(test_device_allow_deny_allow_same_access),
+    );
+    let split_allow = ConditionalTest::new(
+        "device_split_allow",
+        Box::new(can_run),
+        Box::new(test_device_split_allow),
+    );
     test_group.add(vec![
         Box::new(default_deny),
         Box::new(redundant_deny),
         Box::new(deny_on_allow_all),
         Box::new(allow_then_deny_write),
+        Box::new(allow_deny_allow_same_access),
+        Box::new(split_allow),
     ]);
     test_group
 }

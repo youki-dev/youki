@@ -1932,8 +1932,7 @@ fn spec_allows_device(
 /// Each node is also opened for reading and writing at once. The write check opens the device
 /// without writing data. Only block devices: the runtime's default rules (the same list in runc
 /// and youki) allow a few char devices whatever the spec says, so a char node cannot be checked
-/// from the spec alone. `spec_allows_device` folds per access bit, so a spec granting read and
-/// write through two separate allow rules is outside what the read+write expectation models.
+/// from the spec alone.
 pub fn validate_device_cgroup(spec: &Spec) {
     let block_nodes: Vec<_> = spec
         .linux()
