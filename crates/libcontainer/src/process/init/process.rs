@@ -14,6 +14,7 @@ use oci_spec::runtime::{
     IOPriorityClass, LinuxIOPriority, LinuxNamespaceType, LinuxNetDevice, LinuxPersonalityDomain,
     LinuxSchedulerFlag, LinuxSchedulerPolicy, Scheduler, Spec, User,
 };
+use pathrs::error::ErrorKind;
 use pathrs::flags::OpenFlags;
 use pathrs::procfs::{ProcfsBase, ProcfsHandle, ProcfsHandleBuilder};
 
@@ -790,6 +791,26 @@ fn do_pivot_root(
     }
 }
 
+fn read_proc_self_entry(entry: &str) -> Result<String> {
+    let mut content = String::new();
+    match ProcfsHandle::new()?.open(ProcfsBase::ProcSelf, entry, OpenFlags::O_RDONLY) {
+        Ok(mut file) => {
+            file.read_to_string(&mut content).map_err(|err| {
+                tracing::error!(?err, ?entry, "failed to read proc entry");
+                InitProcessError::Io(err)
+            })?;
+        }
+        // Absence of the entry is not the same as an explicit "deny".
+        Err(err) if is_missing_proc_entry(err.kind()) => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(content)
+}
+
+fn is_missing_proc_entry(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::OsError(Some(libc::ENOENT)))
+}
+
 // Before 3.19 it was possible for an unprivileged user to enter an user namespace,
 // become root and then call setgroups in order to drop membership in supplementary
 // groups. This allowed access to files which blocked access based on being a member
@@ -815,15 +836,16 @@ fn do_pivot_root(
 // Privileged user starting a normal container: Just add the supplementary groups.
 //
 fn set_supplementary_gids(user: &User, syscall: &dyn Syscall) -> Result<()> {
-    let mut setgroups = String::new();
-    ProcfsHandle::new()?
-        .open(ProcfsBase::ProcSelf, "setgroups", OpenFlags::O_RDONLY)?
-        .read_to_string(&mut setgroups)
-        .map_err(|err| {
-            tracing::error!(?err, "failed to read setgroups");
-            InitProcessError::Io(err)
-        })?;
+    if user
+        .additional_gids()
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return Ok(());
+    }
 
+    let setgroups = read_proc_self_entry("setgroups")?;
     set_supplementary_gids_with_setgroups(user, &setgroups, syscall)
 }
 
@@ -833,17 +855,15 @@ pub(crate) fn set_supplementary_gids_with_setgroups(
     syscall: &dyn Syscall,
 ) -> Result<()> {
     let additional_gids = user.additional_gids().as_deref().unwrap_or_default();
+    if additional_gids.is_empty() {
+        return Ok(());
+    }
 
     if setgroups.trim() == "deny" {
-        if additional_gids.is_empty() {
-            return Ok(());
-        }
         tracing::error!("cannot set supplementary gids, setgroup is disabled");
         return Err(InitProcessError::SetGroupDisabled);
     }
 
-    // An empty list too: the process must not keep the supplementary groups of whoever started
-    // the runtime, as runc and crun make sure.
     let gids: Vec<Gid> = additional_gids
         .iter()
         .map(|gid| Gid::from_raw(*gid))
@@ -1185,7 +1205,7 @@ mod tests {
 
     #[test]
     fn test_set_supplementary_gids() -> Result<()> {
-        // No additional GIDs: the caller's supplementary groups are dropped where setgroups is allowed
+        // No additional GIDs: no setgroups call is needed.
         let user = UserBuilder::default().build().unwrap();
         let syscall = create_syscall();
         assert!(set_supplementary_gids(&user, syscall.as_ref()).is_ok());
@@ -1194,10 +1214,7 @@ mod tests {
             .downcast_ref::<TestHelperSyscall>()
             .unwrap()
             .get_groups_calls();
-        match fs::read_to_string("/proc/self/setgroups")?.trim() {
-            "deny" => assert!(calls.is_empty()),
-            _ => assert_eq!(calls, vec![Vec::<Gid>::new()]),
-        }
+        assert!(calls.is_empty());
 
         let tests = vec![
             (
@@ -1222,11 +1239,11 @@ mod tests {
         for (user, want) in tests.into_iter() {
             let syscall = create_syscall();
             let result = set_supplementary_gids(&user, syscall.as_ref());
-            match fs::read_to_string("/proc/self/setgroups")?.trim() {
+            match read_proc_self_entry("setgroups")?.trim() {
                 "deny" => {
                     assert!(result.is_err());
                 }
-                "allow" => {
+                "" | "allow" => {
                     assert!(result.is_ok());
                     let got = syscall
                         .as_any()
@@ -1244,6 +1261,84 @@ mod tests {
                 _ => unreachable!("setgroups value unknown"),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_supplementary_gids_with_setgroups() -> Result<()> {
+        let user = UserBuilder::default()
+            .additional_gids(vec![33, 34])
+            .build()?;
+        let syscall = create_syscall();
+        assert!(matches!(
+            set_supplementary_gids_with_setgroups(&user, "deny\n", syscall.as_ref()),
+            Err(InitProcessError::SetGroupDisabled)
+        ));
+        let calls = syscall
+            .as_any()
+            .downcast_ref::<TestHelperSyscall>()
+            .unwrap()
+            .get_groups_calls();
+        assert!(calls.is_empty());
+
+        assert!(set_supplementary_gids_with_setgroups(&user, "", syscall.as_ref()).is_ok());
+        let calls = syscall
+            .as_any()
+            .downcast_ref::<TestHelperSyscall>()
+            .unwrap()
+            .get_groups_calls();
+        assert_eq!(calls, vec![vec![Gid::from_raw(33), Gid::from_raw(34)]]);
+
+        let empty_user = UserBuilder::default().build()?;
+        for setgroups in ["allow\n", "deny\n"] {
+            let syscall = create_syscall();
+            assert!(
+                set_supplementary_gids_with_setgroups(&empty_user, setgroups, syscall.as_ref())
+                    .is_ok()
+            );
+            let calls = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap()
+                .get_groups_calls();
+            assert!(calls.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_missing_setgroups_entry() -> Result<()> {
+        // A missing proc entry is treated as allowed, unlike an explicit "deny".
+        let setgroups = read_proc_self_entry("setgroups-missing")?;
+        assert!(setgroups.is_empty());
+
+        let user = UserBuilder::default().additional_gids(vec![33]).build()?;
+        let syscall = create_syscall();
+        assert!(set_supplementary_gids_with_setgroups(&user, &setgroups, syscall.as_ref()).is_ok());
+        let calls = syscall
+            .as_any()
+            .downcast_ref::<TestHelperSyscall>()
+            .unwrap()
+            .get_groups_calls();
+        assert_eq!(calls, vec![vec![Gid::from_raw(33)]]);
+
+        // Permission errors are not mistaken for a missing entry.
+        let err = match ProcfsHandle::new()?.open(
+            ProcfsBase::ProcSelf,
+            "setgroups-missing",
+            OpenFlags::O_RDONLY,
+        ) {
+            Ok(_) => anyhow::bail!("opening a missing proc entry should fail"),
+            Err(err) => err,
+        };
+        assert!(is_missing_proc_entry(err.kind()));
+        assert!(!is_missing_proc_entry(ErrorKind::OsError(Some(
+            libc::EACCES
+        ))));
+        assert!(!is_missing_proc_entry(ErrorKind::OsError(Some(
+            libc::EPERM
+        ))));
+        assert!(!is_missing_proc_entry(ErrorKind::OsError(None)));
         Ok(())
     }
 

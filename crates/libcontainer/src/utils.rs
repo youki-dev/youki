@@ -350,9 +350,12 @@ pub fn can_use_setgroups(syscall: &dyn Syscall) -> Result<bool, std::io::Error> 
     if !is_in_new_userns()? {
         return Ok(true);
     }
-    Ok(setgroups_allowed(&std::fs::read_to_string(
-        "/proc/self/setgroups",
-    )?))
+    match std::fs::read_to_string("/proc/self/setgroups") {
+        Ok(setgroups) => Ok(setgroups_allowed(&setgroups)),
+        // Kernels without this proc entry leave setgroups enabled.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
 }
 
 fn setgroups_allowed(setgroups: &str) -> bool {

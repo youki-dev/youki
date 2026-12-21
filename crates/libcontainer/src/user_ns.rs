@@ -139,8 +139,8 @@ pub struct UserNamespaceConfig {
     pub(crate) gid_mappings: Option<Vec<LinuxIdMapping>>,
     /// Info on the user namespaces
     pub user_namespace: Option<LinuxNamespace>,
-    /// Is the container requested by a privileged user
-    pub privileged: bool,
+    /// Whether setgroups may remain enabled in the child user namespace
+    pub allow_setgroups: bool,
     /// Path to the id mappings
     pub id_mapper: UserNamespaceIDMapper,
 }
@@ -148,11 +148,15 @@ pub struct UserNamespaceConfig {
 impl UserNamespaceConfig {
     pub fn new(spec: &Spec) -> Result<Option<Self>> {
         let syscall = create_syscall();
-        let privileged = utils::can_use_setgroups(&*syscall)?;
-        Self::from_spec(spec, &*syscall, privileged)
+        let allow_setgroups = utils::can_use_setgroups(&*syscall)?;
+        Self::from_spec(spec, &*syscall, allow_setgroups)
     }
 
-    fn from_spec(spec: &Spec, syscall: &dyn Syscall, privileged: bool) -> Result<Option<Self>> {
+    fn from_spec(
+        spec: &Spec,
+        syscall: &dyn Syscall,
+        allow_setgroups: bool,
+    ) -> Result<Option<Self>> {
         let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
         let namespaces = Namespaces::try_from(linux.namespaces().as_ref())
             .map_err(ValidateSpecError::Namespaces)?;
@@ -163,7 +167,7 @@ impl UserNamespaceConfig {
         if user_namespace.is_some() && user_namespace.unwrap().path().is_none() {
             tracing::debug!("container with new user namespace should be created");
 
-            validate_spec_for_new_user_ns_with_setgroups(spec, syscall, privileged).map_err(
+            validate_spec_for_new_user_ns_with_setgroups(spec, syscall, allow_setgroups).map_err(
                 |err| {
                     tracing::error!("failed to validate spec for new user namespace: {}", err);
                     err
@@ -175,7 +179,7 @@ impl UserNamespaceConfig {
                 uid_mappings: linux.uid_mappings().to_owned(),
                 gid_mappings: linux.gid_mappings().to_owned(),
                 user_namespace: user_namespace.cloned(),
-                privileged,
+                allow_setgroups,
                 id_mapper: UserNamespaceIDMapper::new(),
             };
             // A runtime with root in its user namespace writes every range itself;
@@ -241,7 +245,7 @@ impl TryFrom<&Linux> for UserNamespaceConfig {
             uid_mappings: linux.uid_mappings().to_owned(),
             gid_mappings: linux.gid_mappings().to_owned(),
             user_namespace: user_namespace.cloned(),
-            privileged: utils::can_use_setgroups(&*syscall)?,
+            allow_setgroups: utils::can_use_setgroups(&*syscall)?,
             id_mapper: UserNamespaceIDMapper::new(),
         })
     }
@@ -280,7 +284,7 @@ fn validate_spec_for_new_user_ns(
 fn validate_spec_for_new_user_ns_with_setgroups(
     spec: &Spec,
     syscall: &dyn Syscall,
-    privileged: bool,
+    allow_setgroups: bool,
 ) -> std::result::Result<(), ValidateSpecError> {
     tracing::debug!(
         ?spec,
@@ -317,7 +321,7 @@ fn validate_spec_for_new_user_ns_with_setgroups(
         .as_ref()
         .and_then(|process| process.user().additional_gids().as_ref())
     {
-        match (privileged, additional_gids.is_empty()) {
+        match (allow_setgroups, additional_gids.is_empty()) {
             (true, false) => {
                 for gid in additional_gids {
                     if !is_id_mapped(*gid, gid_mappings) {
@@ -855,7 +859,7 @@ mod tests {
 
         let spec = build_keep_id_spec(Some(vec![1000]))?;
         let mut config = UserNamespaceConfig::from_spec(&spec, &*syscall, true)?.unwrap();
-        assert!(config.privileged);
+        assert!(config.allow_setgroups);
         assert!(config.newuidmap.is_none());
         assert!(config.newgidmap.is_none());
 
@@ -900,14 +904,14 @@ mod tests {
         let expected_map = "0 1 1000\n1000 0 1\n1001 1001 64536";
 
         // Outer user namespace with euid 0, setgroups "allow", and no additionalGids:
-        // mappings are written directly and init clears supplementary groups.
+        // mappings are written directly and init does not call setgroups.
         {
             let syscall = create_syscall();
             syscall.set_id(Uid::from_raw(0), Gid::from_raw(0))?;
 
             let spec = build_keep_id_spec(None)?;
             let mut config = UserNamespaceConfig::from_spec(&spec, &*syscall, true)?.unwrap();
-            assert!(config.privileged);
+            assert!(config.allow_setgroups);
             assert!(config.newuidmap.is_none());
             assert!(config.newgidmap.is_none());
 
@@ -936,12 +940,12 @@ mod tests {
                 .downcast_ref::<TestHelperSyscall>()
                 .unwrap()
                 .get_groups_calls();
-            assert_eq!(calls, vec![Vec::<Gid>::new()]);
+            assert!(calls.is_empty());
         }
 
         // Outer user namespace with euid 0 and setgroups "deny":
         // mappings are still written directly without newuidmap/newgidmap,
-        // config.privileged is false so setup_mapping denies setgroups in the
+        // allow_setgroups is false so setup_mapping denies setgroups in the
         // child, and init skips setgroups when additionalGids is empty.
         {
             let syscall = create_syscall();
@@ -957,7 +961,7 @@ mod tests {
 
             let spec = build_keep_id_spec(None)?;
             let mut config = UserNamespaceConfig::from_spec(&spec, &*syscall, false)?.unwrap();
-            assert!(!config.privileged);
+            assert!(!config.allow_setgroups);
             assert!(config.newuidmap.is_none());
             assert!(config.newgidmap.is_none());
 

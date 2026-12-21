@@ -476,7 +476,7 @@ fn handle_seccomp_notify(
 
 fn setup_mapping(config: &UserNamespaceConfig, pid: Pid) -> Result<()> {
     tracing::debug!("write mapping for pid {:?}", pid);
-    if !config.privileged {
+    if !config.allow_setgroups {
         // The main process is running as an unprivileged user and cannot write the mapping
         // until "deny" has been written to setgroups. See CVE-2014-8989.
         std::fs::write(format!("/proc/{pid}/setgroups"), "deny")
@@ -740,7 +740,7 @@ mod tests {
         let id_mapper = UserNamespaceIDMapper::new_test(tmp.path().to_path_buf());
         let ns_config = UserNamespaceConfig {
             uid_mappings: Some(uid_mappings),
-            privileged: true,
+            allow_setgroups: true,
             id_mapper: id_mapper.clone(),
             ..Default::default()
         };
