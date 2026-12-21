@@ -373,9 +373,6 @@ fn fold_rules(rules: &[LinuxDeviceCgroup]) -> Option<Vec<LinuxDeviceCgroup>> {
 
         if let Some(access) = allowed.get_mut(&key) {
             access.subtract(&rule_access);
-            if access.is_empty() {
-                allowed.remove(&key);
-            }
         }
     }
 
@@ -1127,6 +1124,36 @@ Block devices:
         assert!(
             get_allow(&props).is_empty(),
             "wildcard-major fixed-minor allow should fall back to deny-all, got {:?}",
+            get_allow(&props)
+        );
+    }
+
+    #[test]
+    fn test_wildcard_minor_deny_over_wildcard_major_allow_falls_back() {
+        // Without the wildcard-deny check, `deny c *:229 rw` does not overlap the default
+        // `c *:* m`, and `allow c 10:* rwm` would stay in the list leaving 10:229 writable.
+        let allow_major_10 = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(10_i64)
+            .minor(-1_i64)
+            .allow(true)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let deny_minor_229 = LinuxDeviceCgroupBuilder::default()
+            .typ(LinuxDeviceType::C)
+            .major(-1_i64)
+            .minor(229_i64)
+            .allow(false)
+            .access("rw")
+            .build()
+            .unwrap();
+        let props = apply(&resources(vec![allow_major_10, deny_minor_229]), 245);
+
+        assert_eq!(get_policy(&props).as_deref(), Some("strict"));
+        assert!(
+            get_allow(&props).is_empty(),
+            "wildcard-minor deny over wildcard-major allow should fall back to deny-all, got {:?}",
             get_allow(&props)
         );
     }
