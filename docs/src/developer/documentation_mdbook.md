@@ -8,7 +8,7 @@ Currently this documentation is hosted at [https://youki-dev.github.io/youki/](h
 
 The pages are the Markdown files in docs/src. The header and the sidebars are defined in docs/.vitepress/config.mts, so add a new page to the sidebar there.
 
-When testing locally you can manually test the changes by running `npm ci` and then `npm run dev` in the docs directory (after installing Node.js), which will temporarily serve the documentation at `localhost:5173/youki/` by default. You can check the VitePress documentation for more information.  
+When testing locally you can manually test the changes by running `npm ci` and then `npm run dev` in the docs directory (after installing Node.js), which will temporarily serve the documentation at `localhost:5173/youki/` by default. You can check the VitePress documentation for more information.
 (If you are running inside a Dev Container, use `npm run dev -- --host 0.0.0.0` instead)
 
 If you want to test it using gh-pages on your own fork, you can use following steps in the docs directory.
