@@ -11,8 +11,12 @@ use oci_spec::runtime::LinuxResources;
 use oci_spec::runtime::{
     LinuxDevice, LinuxDeviceBuilder, LinuxDeviceCgroup, LinuxDeviceCgroupBuilder, LinuxDeviceType,
 };
+use pathrs::flags::OpenFlags;
+use pathrs::procfs::{ProcfsBase, ProcfsHandle};
+use procfs::{FromRead, ProcessCGroups};
 
 use super::stats::Stats;
+use super::systemd::cgroups_path::CgroupsPath;
 use super::{systemd, v1, v2};
 
 pub const CGROUP_PROCS: &str = "cgroup.procs";
@@ -605,6 +609,69 @@ pub(crate) fn clean_cgroup_path(path: &Path) -> PathBuf {
     cleaned
 }
 
+/// infer_sub_cgroup returns the trailing sub-cgroup after landlord within the init cgroup path.
+fn infer_sub_cgroup(
+    landlord_cgroup_path: &Path,
+    init_cgroup_pathname: &str,
+    systemd_cgroup: bool,
+) -> Option<String> {
+    if systemd_cgroup
+        && landlord_cgroup_path.is_relative()
+        && let Ok(systemd_cgroup_path) = CgroupsPath::try_from(landlord_cgroup_path)
+    {
+        // systemd manager
+        return systemd_cgroup_path.infer_sub_cgroup(init_cgroup_pathname);
+    }
+
+    // cgroupfs manager
+    let mut landlord = clean_cgroup_path(landlord_cgroup_path);
+    if landlord.is_relative() {
+        landlord = PathBuf::from("/").join(landlord);
+    }
+
+    let proc_path = clean_cgroup_path(Path::new(init_cgroup_pathname));
+
+    let suffix = proc_path.strip_prefix(&landlord).ok()?;
+    if suffix.as_os_str().is_empty() {
+        return None;
+    }
+
+    suffix.to_str()?.to_owned().into()
+}
+
+/// infer_init_sub_cgroup reads `/proc/<pid>/cgroup` and returns the trailing sub-cgroup for cgroup v2.
+/// It returns `None` if the host is not unified or the sub-cgroup cannot be inferred.
+pub fn infer_init_sub_cgroup(
+    init_pid: u32,
+    landlord_cgroup_path: &Path,
+    systemd_cgroup: bool,
+) -> Option<String> {
+    match get_cgroup_setup() {
+        Ok(CgroupSetup::Unified) => {}
+        Ok(_) | Err(_) => return None,
+    }
+
+    let proc_cgroups = (|| -> Result<ProcessCGroups, Box<dyn std::error::Error>> {
+        Ok(ProcessCGroups::from_read(ProcfsHandle::new()?.open(
+            ProcfsBase::ProcPid(init_pid),
+            "cgroup",
+            OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
+        )?)?)
+    })()
+    .map_err(|e| {
+        tracing::debug!("failed to get cgroup for init process {init_pid}: {e}");
+        e
+    })
+    .ok()?;
+
+    let proc_cgroup = proc_cgroups
+        .into_iter()
+        // Only cgroup v2 has a single entry with an empty controller list.
+        .find(|c| c.controllers.is_empty())?;
+
+    infer_sub_cgroup(landlord_cgroup_path, &proc_cgroup.pathname, systemd_cgroup)
+}
+
 #[cfg(any(feature = "cgroupsv2_devices", feature = "v1"))]
 pub(crate) fn default_allow_devices() -> Vec<LinuxDeviceCgroup> {
     vec![
@@ -863,6 +930,25 @@ mod tests {
     }
 
     #[test]
+    fn test_join_safely_stays_under_root() {
+        let root = PathBuf::from("/sys/fs/cgroup");
+        let cases = [
+            ("/a/b", "/sys/fs/cgroup/a/b"),
+            ("a/b", "/sys/fs/cgroup/a/b"),
+            ("/../../../xx/yy", "/sys/fs/cgroup/xx/yy"),
+            ("../../xx", "/sys/fs/cgroup/xx"),
+            ("/a/../../..", "/sys/fs/cgroup"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                root.join_safely(input).unwrap(),
+                PathBuf::from(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
     fn test_clean_cgroup_path() {
         let cases = [
             ("/a/b/c", "/a/b/c"),
@@ -886,20 +972,52 @@ mod tests {
     }
 
     #[test]
-    fn test_join_safely_stays_under_root() {
-        let root = PathBuf::from("/sys/fs/cgroup");
+    fn test_infer_sub_cgroup() {
         let cases = [
-            ("/a/b", "/sys/fs/cgroup/a/b"),
-            ("a/b", "/sys/fs/cgroup/a/b"),
-            ("/../../../xx/yy", "/sys/fs/cgroup/xx/yy"),
-            ("../../xx", "/sys/fs/cgroup/xx"),
-            ("/a/../../..", "/sys/fs/cgroup"),
+            ("/docker/id", "/docker/id/init", true, Some("init")),
+            ("/docker/id", "/docker/id", true, None),
+            ("/docker/id", "/docker/other/init", true, None),
+            ("/test", "/test-foo/init", true, None),
+            ("docker/id", "/docker/id/init", true, Some("init")),
+            ("/a/./b", "/a/b/init", true, Some("init")),
+            ("/a/b/../c", "/a/c/init", true, Some("init")),
+            (":youki:id", "/youki-id.scope/init", true, Some("init")),
+            (
+                "system.slice:docker:id",
+                "/system.slice/docker-id.scope/a/b",
+                true,
+                Some("a/b"),
+            ),
+            ("a:b:c:d", "/a/b/c/d/init", true, None),
+            ("/docker/id", "", true, None),
+            ("/", "/a/b", true, Some("a/b")),
+            (
+                "/system.slice:docker:id",
+                "/system.slice:docker:id/init",
+                true,
+                Some("init"),
+            ),
+            ("/docker/id", "/docker/id/", true, None),
+            // systemd_cgroup=false forces cgroupfs handling even for colon paths.
+            (":youki:id", "/youki-id.scope/init", false, None),
+            (
+                "system.slice:docker:id",
+                "/system.slice/docker-id.scope/a/b",
+                false,
+                None,
+            ),
+            (
+                "569d5ce3afe1074769f67",
+                "/569d5ce3afe1074769f67/init",
+                false,
+                Some("init"),
+            ),
         ];
-        for (input, expected) in cases {
+        for (landlord, init, systemd_cgroup, expected) in cases {
             assert_eq!(
-                root.join_safely(input).unwrap(),
-                PathBuf::from(expected),
-                "input: {input}"
+                infer_sub_cgroup(Path::new(landlord), init, systemd_cgroup).as_deref(),
+                expected,
+                "landlord: {landlord:?} systemd_cgroup: {systemd_cgroup}"
             );
         }
     }
