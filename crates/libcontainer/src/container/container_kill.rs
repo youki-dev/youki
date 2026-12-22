@@ -37,13 +37,13 @@ impl Container {
             !all && signal == signal::Signal::SIGKILL && self.spec()?.shared_pid_ns;
         match self.can_kill() {
             true if shared_pid_ns_kill => {
-                self.kill_shared_pid_ns(signal)?;
+                self.kill_all_or_init(signal)?;
             }
             true => {
                 self.do_kill(signal, all)?;
             }
             false if shared_pid_ns_kill && self.status() == ContainerStatus::Stopped => {
-                self.kill_shared_pid_ns(signal)?;
+                self.kill_all_or_init(signal)?;
             }
             false if all && self.status() == ContainerStatus::Stopped => {
                 self.do_kill(signal, all)?;
@@ -69,7 +69,9 @@ impl Container {
         }
     }
 
-    fn kill_shared_pid_ns(&self, signal: signal::Signal) -> Result<(), LibcontainerError> {
+    /// Signals every process in the container cgroup, or only init when
+    /// creation left the container outside its cgroup.
+    pub(crate) fn kill_all_or_init(&self, signal: signal::Signal) -> Result<(), LibcontainerError> {
         let fallback = self.spec()?.cgroup_permission_fallback;
         // a stopped container's pid may already belong to another process
         let init = match self.status() {
