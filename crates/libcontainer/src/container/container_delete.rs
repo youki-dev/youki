@@ -45,7 +45,7 @@ impl Container {
                 // deletion of status `created` without `force` flag. But both
                 // `runc` and `crun` allows deleting `created`. Therefore we
                 // decided to follow `runc` and `crun`.
-                self.do_kill(signal::Signal::SIGKILL, true)?;
+                self.kill_all_or_init(signal::Signal::SIGKILL)?;
                 self.set_status(ContainerStatus::Stopped).save()?;
             }
             ContainerStatus::Creating | ContainerStatus::Running | ContainerStatus::Paused => {
@@ -53,7 +53,7 @@ impl Container {
                 // force flag is set. In the force case, we need to clean up any
                 // processes associated with containers.
                 if force {
-                    self.do_kill(signal::Signal::SIGKILL, true)?;
+                    self.kill_all_or_init(signal::Signal::SIGKILL)?;
                     self.set_status(ContainerStatus::Stopped).save()?;
                 } else {
                     tracing::error!(
