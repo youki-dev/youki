@@ -1065,11 +1065,10 @@ fn set_home_from_path(envs: &mut HashMap<String, String>, dir_home: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
     use std::ffi::OsStr;
-    use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::{env, fs};
 
     use anyhow::Result;
     #[cfg(feature = "libseccomp")]

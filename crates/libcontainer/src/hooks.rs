@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::{thread, time};
 
 use nix::fcntl::{OFlag, open};
@@ -38,21 +38,35 @@ pub enum HookError {
 
 type Result<T> = std::result::Result<T, HookError>;
 
-fn resolve_hook_executable(path: &Path, envs: &HashMap<String, String>) -> PathBuf {
+fn candidate_hook_executables(path: &Path, envs: &HashMap<String, String>) -> Result<Vec<CString>> {
     if path.as_os_str().as_bytes().contains(&b'/') {
-        return path.to_path_buf();
+        return Ok(vec![to_cstring(path.as_os_str().as_bytes())?]);
     }
     let search_path = envs
         .get("PATH")
         .map(String::as_str)
         .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-    for dir in search_path.split(':').filter(|d| !d.is_empty()) {
-        let candidate = Path::new(dir).join(path);
-        if fs::metadata(&candidate).is_ok() {
-            return candidate;
-        }
+    let mut candidates = Vec::new();
+    for dir in search_path.split(':') {
+        let candidate = if dir.is_empty() {
+            // POSIX execvp treats an empty PATH component as the current directory.
+            path.to_path_buf()
+        } else {
+            Path::new(dir).join(path)
+        };
+        candidates.push(to_cstring(candidate.as_os_str().as_bytes())?);
     }
-    path.to_path_buf()
+    Ok(candidates)
+}
+
+fn waitpid_retry(pid: libc::pid_t, status: &mut libc::c_int, options: libc::c_int) -> libc::pid_t {
+    loop {
+        let waited = unsafe { libc::waitpid(pid, status, options) };
+        if waited < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return waited;
+    }
 }
 
 fn to_cstring(bytes: &[u8]) -> Result<CString> {
@@ -69,8 +83,9 @@ fn spawn_hook_without_env_lock(
     cwd: Option<&Path>,
     envs: &HashMap<String, String>,
 ) -> Result<(Pid, File)> {
-    let exe_path = resolve_hook_executable(hook.path(), envs);
-    let exe_cstr = to_cstring(exe_path.as_os_str().as_bytes())?;
+    let candidate_cstrs = candidate_hook_executables(hook.path(), envs)?;
+    let candidate_ptrs: Vec<*const libc::c_char> =
+        candidate_cstrs.iter().map(|s| s.as_ptr()).collect();
 
     let mut argv_cstrs = Vec::new();
     if let Some((arg0, args)) = hook.args().as_ref().and_then(|a| a.split_first()) {
@@ -126,43 +141,55 @@ fn spawn_hook_without_env_lock(
         std::mem::forget(devnull);
 
         unsafe {
-            if libc::dup2(stdin_r_fd, libc::STDIN_FILENO) < 0 {
-                let err = *libc::__errno_location();
+            let write_err_and_exit = |err: i32| -> ! {
                 let _ = libc::write(
                     err_w_fd,
                     err.to_ne_bytes().as_ptr().cast(),
                     std::mem::size_of::<i32>(),
                 );
                 libc::_exit(127);
+            };
+            if libc::dup2(stdin_r_fd, libc::STDIN_FILENO) < 0 {
+                write_err_and_exit(*libc::__errno_location());
+            }
+            // If stdin_r_fd was already fd 0, dup2(0, 0) preserves O_CLOEXEC.
+            if stdin_r_fd == libc::STDIN_FILENO
+                && libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, 0) < 0
+            {
+                write_err_and_exit(*libc::__errno_location());
             }
             if libc::dup2(devnull_fd, libc::STDOUT_FILENO) < 0 {
-                let err = *libc::__errno_location();
-                let _ = libc::write(
-                    err_w_fd,
-                    err.to_ne_bytes().as_ptr().cast(),
-                    std::mem::size_of::<i32>(),
-                );
-                libc::_exit(127);
+                write_err_and_exit(*libc::__errno_location());
+            }
+            if devnull_fd == libc::STDOUT_FILENO
+                && libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0) < 0
+            {
+                write_err_and_exit(*libc::__errno_location());
             }
             if let Some(ref dir) = cwd_cstr {
                 if libc::chdir(dir.as_ptr()) != 0 {
-                    let err = *libc::__errno_location();
-                    let _ = libc::write(
-                        err_w_fd,
-                        err.to_ne_bytes().as_ptr().cast(),
-                        std::mem::size_of::<i32>(),
-                    );
-                    libc::_exit(127);
+                    write_err_and_exit(*libc::__errno_location());
                 }
             }
-            libc::execve(exe_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
-            let err = *libc::__errno_location();
-            let _ = libc::write(
-                err_w_fd,
-                err.to_ne_bytes().as_ptr().cast(),
-                std::mem::size_of::<i32>(),
-            );
-            libc::_exit(127);
+            // Restore SIGPIPE to SIG_DFL to match std::process::Command::spawn.
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGPIPE, &sa, std::ptr::null_mut());
+
+            let mut seen_eacces = false;
+            let mut last_err = libc::ENOENT;
+            for &exe_ptr in &candidate_ptrs {
+                libc::execve(exe_ptr, argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                let err = *libc::__errno_location();
+                last_err = err;
+                match err {
+                    libc::EACCES => seen_eacces = true,
+                    libc::ENOENT | libc::ENOTDIR | libc::ESTALE | libc::EPERM => {}
+                    _ => write_err_and_exit(err),
+                }
+            }
+            write_err_and_exit(if seen_eacces { libc::EACCES } else { last_err });
         }
     }
 
@@ -184,7 +211,7 @@ fn spawn_hook_without_env_lock(
     }
     if read_total == err_buf.len() {
         let mut status = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        waitpid_retry(pid, &mut status, 0);
         let errno = i32::from_ne_bytes(err_buf);
         return Err(HookError::CommandExecute(
             std::io::Error::from_raw_os_error(errno),
@@ -214,7 +241,7 @@ fn wait_for_hook(pid: Pid, timeout_sec: Option<i64>) -> Result<()> {
             }
             if time::Instant::now() >= deadline {
                 let _ = signal::kill(pid, signal::Signal::SIGKILL);
-                unsafe { libc::waitpid(pid.as_raw(), &mut status, 0) };
+                waitpid_retry(pid.as_raw(), &mut status, 0);
                 return Err(HookError::Timeout);
             }
             thread::sleep(time::Duration::from_millis(1));
@@ -288,7 +315,7 @@ pub fn run_hooks(
                 if e.kind() != ErrorKind::BrokenPipe {
                     let _ = signal::kill(hook_process_pid, signal::Signal::SIGKILL);
                     let mut status = 0;
-                    unsafe { libc::waitpid(hook_process_pid.as_raw(), &mut status, 0) };
+                    waitpid_retry(hook_process_pid.as_raw(), &mut status, 0);
                     return Err(HookError::WriteContainerState(e));
                 }
             }
@@ -632,5 +659,130 @@ mod test {
             hung, 0,
             "run_hooks deadlocked on std::env lock in {hung}/20 forked children"
         );
+    }
+
+    #[test]
+    fn test_run_hooks_path_skips_non_executable_and_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir1 = tempfile::tempdir()?;
+        let dir2 = tempfile::tempdir()?;
+        let dir3 = tempfile::tempdir()?;
+
+        // Non-executable file in dir1 and directory in dir2 should not mask dir3.
+        let non_exec = dir1.path().join("myhook");
+        fs::write(&non_exec, "#!/bin/sh\nexit 42\n")?;
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))?;
+
+        let sub_dir = dir2.path().join("myhook");
+        fs::create_dir(&sub_dir)?;
+
+        let real_exec = dir3.path().join("myhook");
+        fs::write(&real_exec, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&real_exec, fs::Permissions::from_mode(0o755))?;
+
+        let path_val = format!(
+            "{}:{}:{}",
+            dir1.path().display(),
+            dir2.path().display(),
+            dir3.path().display()
+        );
+        let hook = HookBuilder::default()
+            .path("myhook")
+            .env(vec![format!("PATH={path_val}")])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        run_hooks(Some(&vec![hook]), Some(&state), None, None, None)
+            .context("expected later executable in PATH to run")?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_hooks_path_exhaustion_does_not_run_cwd_helper() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let trusted = tempfile::tempdir()?;
+        let workdir = tempfile::tempdir()?;
+
+        let cwd_helper = workdir.path().join("missing-helper");
+        fs::write(&cwd_helper, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&cwd_helper, fs::Permissions::from_mode(0o755))?;
+
+        let hook = HookBuilder::default()
+            .path("missing-helper")
+            .env(vec![format!("PATH={}", trusted.path().display())])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        let res = run_hooks(
+            Some(&vec![hook]),
+            Some(&state),
+            Some(workdir.path()),
+            None,
+            None,
+        );
+        assert!(
+            matches!(res, Err(HookError::CommandExecute(_))),
+            "expected CommandExecute error when PATH does not contain cwd, got {res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_hooks_empty_path_component_uses_cwd() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let trusted = tempfile::tempdir()?;
+        let workdir = tempfile::tempdir()?;
+
+        let cwd_helper = workdir.path().join("cwd-helper");
+        fs::write(&cwd_helper, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&cwd_helper, fs::Permissions::from_mode(0o755))?;
+
+        // Leading ':' means empty PATH component (cwd) is searched first.
+        let hook = HookBuilder::default()
+            .path("cwd-helper")
+            .env(vec![format!("PATH=:{}", trusted.path().display())])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        run_hooks(
+            Some(&vec![hook]),
+            Some(&state),
+            Some(workdir.path()),
+            None,
+            None,
+        )
+        .context("expected empty PATH component to resolve against hook cwd")?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_hooks_restores_sigpipe_default() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("check_sigpipe.sh");
+        // Verify SIGPIPE is not ignored (SigIgn bit for signal 13 is 0x1000).
+        fs::write(
+            &script,
+            "#!/bin/sh\nline=$(grep ^SigIgn: /proc/self/status)\nhex=${line#SigIgn:}\nhex=$(echo $hex)\n[ $((0x$hex & 0x1000)) -eq 0 ]\n",
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let hook = HookBuilder::default()
+            .path(&script)
+            .env(vec!["PATH=/usr/bin:/bin".to_string()])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        run_hooks(Some(&vec![hook]), Some(&state), None, None, None)
+            .context("expected SIGPIPE to be restored to SIG_DFL for hook process")?;
+        Ok(())
     }
 }
