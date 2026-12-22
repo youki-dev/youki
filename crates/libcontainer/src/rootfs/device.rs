@@ -619,6 +619,11 @@ mod tests {
             mknod_args.len(),
             "expected duplicate device path /dev/null to be mknod'd only once"
         );
+        assert_eq!(
+            Mode::from_bits_truncate(0o666),
+            mknod_args[0].perm,
+            "expected first-seen device entry mode (0o666) to be preserved"
+        );
 
         let bind_device = Device::new_with_syscall(Box::<TestHelperSyscall>::default());
         bind_device.create_devices(tmp_dir.path(), [&dev1, &dev2], true)?;
