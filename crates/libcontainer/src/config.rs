@@ -59,6 +59,11 @@ pub struct YoukiConfig {
     /// configurations written by older versions.
     #[serde(default)]
     pub shared_pid_ns: bool,
+    /// Whether creation was allowed to leave the container in its parent
+    /// cgroup on a permission error. False in configurations written by
+    /// older versions.
+    #[serde(default)]
+    pub cgroup_permission_fallback: bool,
 }
 
 impl YoukiConfig {
@@ -91,6 +96,7 @@ impl YoukiConfig {
                 systemd_cgroup,
             )?,
             shared_pid_ns: !private_pid_ns,
+            cgroup_permission_fallback: false,
         })
     }
 

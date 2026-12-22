@@ -4,8 +4,6 @@ use nix::sys::signal::{self};
 use super::{Container, ContainerStatus};
 use crate::error::LibcontainerError;
 use crate::signal::Signal;
-use crate::syscall::syscall::create_syscall;
-use crate::utils::rootless_required;
 
 impl Container {
     /// Sends the specified signal to the container init process
@@ -65,20 +63,32 @@ impl Container {
         all: bool,
     ) -> Result<(), LibcontainerError> {
         if all {
-            self.kill_all_processes(signal)
+            self.kill_all_processes(signal).map(|_| ())
         } else {
             self.kill_one_process(signal)
         }
     }
 
     fn kill_shared_pid_ns(&self, signal: signal::Signal) -> Result<(), LibcontainerError> {
+        let fallback = self.spec()?.cgroup_permission_fallback;
+        // a stopped container's pid may already belong to another process
+        let init = match self.status() {
+            ContainerStatus::Stopped => None,
+            _ => self.pid(),
+        };
         match self.kill_all_processes(signal) {
-            Ok(()) => Ok(()),
-            // A rootless container may have been left in its parent cgroup
-            // when it could not create its own, so fall back to killing
-            // only the init process, as runc does.
-            Err(err) if rootless_required(&*create_syscall()).unwrap_or(false) => {
-                tracing::warn!(id = ?self.id(), ?err, "failed to kill all processes, possibly due to lack of cgroup; killing the init process only");
+            // creation may have left the container in its parent cgroup, so
+            // its own cgroup may be missing or not hold init
+            Ok(pids) if fallback && init.is_some_and(|init| !pids.contains(&init)) => {
+                tracing::warn!(id = ?self.id(), "init process is not in the container cgroup; killing it directly");
+                self.kill_one_process(signal)
+            }
+            Ok(_) => Ok(()),
+            Err(err) if fallback => {
+                tracing::warn!(id = ?self.id(), ?err, "failed to kill all processes, possibly due to lack of cgroup");
+                if init.is_none() {
+                    return Err(LibcontainerError::IncorrectStatus(self.status()));
+                }
                 self.kill_one_process(signal)
             }
             Err(err) => Err(err),
@@ -125,7 +135,10 @@ impl Container {
         Ok(())
     }
 
-    fn kill_all_processes<S: Into<Signal>>(&self, signal: S) -> Result<(), LibcontainerError> {
+    fn kill_all_processes<S: Into<Signal>>(
+        &self,
+        signal: S,
+    ) -> Result<Vec<nix::unistd::Pid>, LibcontainerError> {
         let signal = signal.into().into_raw();
         let cmanager =
             libcgroups::common::create_cgroup_manager(libcgroups::common::CgroupConfig {
@@ -164,6 +177,6 @@ impl Container {
             );
         }
 
-        Ok(())
+        Ok(pids)
     }
 }
