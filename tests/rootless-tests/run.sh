@@ -46,3 +46,36 @@ test $(cat $CGROUP_PATH | wc -l) -eq 2
 
 podman kill exec-test
 podman rm --force --ignore exec-test
+
+# Keep-id maps the invoking user's UID and primary GID into the container,
+# so the container should report the same UID, GID, and only the primary group.
+test_keep_id() {
+    echo "Running keep-id test"
+
+    expected_uid=$(id -u)
+    expected_gid=$(id -g)
+    expected_groups=$(id -g)
+
+    if ! actual=$(podman run --rm --runtime "$runtime" --userns=keep-id busybox sh -c 'echo "$(id -u) $(id -g) $(id -G)"'); then
+        echo "keep-id test failed: podman run failed" >&2
+        return 1
+    fi
+
+    read -r actual_uid actual_gid actual_groups <<EOF
+$actual
+EOF
+
+    if [ "$actual_uid" != "$expected_uid" ] ||
+        [ "$actual_gid" != "$expected_gid" ] ||
+        [ "$actual_groups" != "$expected_groups" ]; then
+        echo "keep-id test failed" >&2
+        echo "  uid: expected=$expected_uid actual=$actual_uid" >&2
+        echo "  gid: expected=$expected_gid actual=$actual_gid" >&2
+        echo "  groups: expected=$expected_groups actual=$actual_groups" >&2
+        return 1
+    fi
+
+    echo "keep-id test passed"
+}
+
+test_keep_id
