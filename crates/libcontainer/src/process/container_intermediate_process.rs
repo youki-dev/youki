@@ -411,6 +411,23 @@ mod tests {
     }
 
     #[test]
+    fn keeps_dumpable_state_on_success() -> Result<()> {
+        crate::test_utils::test_in_child_process(|| {
+            for dumpable in [true, false] {
+                prctl::set_dumpable(dumpable).unwrap();
+                with_dumpable(|| {
+                    assert!(prctl::get_dumpable().unwrap());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(prctl::get_dumpable().unwrap(), dumpable);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn permission_fallback_needs_rootless_and_nothing_asked() -> Result<()> {
         use oci_spec::runtime::{LinuxMemoryBuilder, LinuxResourcesBuilder};
 
