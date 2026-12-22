@@ -13,6 +13,7 @@ use crate::config::YoukiConfig;
 use crate::error::{ErrInvalidSpec, LibcontainerError, MissingSpecError};
 use crate::notify_socket::NOTIFY_FILE;
 use crate::process::args::ContainerType;
+use crate::process::container_intermediate_process::cgroup_permission_fallback;
 use crate::rootfs::utils::is_bind;
 use crate::syscall::syscall::create_syscall;
 use crate::utils::PathBufExt;
@@ -106,8 +107,20 @@ impl InitContainerBuilder {
             None
         };
 
-        let config =
+        let mut config =
             YoukiConfig::from_spec_with_cgroup_manager(&spec, container.id(), use_systemd)?;
+        // the systemd manager does not take the fallback, see
+        // AnyCgroupManager::with_permission_fallback
+        config.cgroup_permission_fallback = !use_systemd && {
+            let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
+            let rootless =
+                utils::rootless_required(&*self.base.syscall.create_syscall()).unwrap_or(false);
+            cgroup_permission_fallback(
+                rootless,
+                linux.cgroups_path().is_some(),
+                linux.resources().as_ref(),
+            )
+        };
         config.save(&container_dir).map_err(|err| {
             tracing::error!(?container_dir, "failed to save config: {}", err);
             err

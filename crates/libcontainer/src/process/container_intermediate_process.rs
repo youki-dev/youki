@@ -335,7 +335,7 @@ fn setup_time_offsets(sender: &mut MainSender, receiver: &mut IntermediateReceiv
 // like runc, a rootless container may be left in its parent cgroup on a
 // permission error only when the spec neither names a cgroup nor asks for
 // limits; otherwise it would run outside the cgroup it asked for
-fn cgroup_permission_fallback(
+pub(crate) fn cgroup_permission_fallback(
     rootless: bool,
     names_cgroup: bool,
     resources: Option<&LinuxResources>,
