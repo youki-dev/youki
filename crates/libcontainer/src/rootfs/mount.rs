@@ -220,7 +220,7 @@ impl Mount {
                     })?;
             }
             _ => {
-                if mount.destination() == Path::new("/dev") {
+                if mount.destination() == Path::new("/dev") && !is_bind(mount) {
                     mount_option_config.flags &= !MsFlags::MS_RDONLY;
                     self.mount_into_container(
                         mount,
@@ -2138,6 +2138,29 @@ mod tests {
                 .check_proc_mount(rootfs.path(), &custom, &mount, None)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_mount_preserves_readonly_for_bind_mounted_dev() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let mount = SpecMountBuilder::default()
+            .destination("/dev")
+            .typ("bind")
+            .source(source.path())
+            .options(vec!["rbind".to_string(), "ro".to_string()])
+            .build()?;
+        let options = MountOptions {
+            root: root.path(),
+            label: None,
+            cgroup_ns: false,
+        };
+
+        let mounter = Mount::new();
+        mounter.setup_mount(&mount, &options)?;
+        let attrs = helper_syscall(&mounter).get_mount_setattr_args();
+        assert_ne!(attrs[0].attr_set & linux::MOUNT_ATTR_RDONLY, 0);
         Ok(())
     }
 

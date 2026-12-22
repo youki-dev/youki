@@ -7,7 +7,7 @@ use oci_spec::runtime::{Linux, Spec};
 use super::device::Device;
 use super::mount::{Mount, MountOptions};
 use super::symlink::Symlink;
-use super::utils::default_devices;
+use super::utils::{default_devices, is_bind};
 use super::{Result, RootfsError};
 use crate::error::MissingSpecError;
 use crate::syscall::Syscall;
@@ -101,6 +101,15 @@ impl RootFS {
 
         self.mount_to_rootfs(linux, spec, rootfs, cgroup_ns)?;
 
+        // A bind-mounted /dev already supplies the devices. Leave the source untouched.
+        if spec.mounts().as_ref().is_some_and(|mounts| {
+            mounts
+                .iter()
+                .any(|m| m.destination() == Path::new("/dev") && is_bind(m))
+        }) {
+            return Ok(());
+        }
+
         let symlinker = Symlink::new();
         symlinker.setup_kcore_symlink(rootfs)?;
         symlinker.setup_default_symlinks(rootfs)?;
@@ -173,10 +182,37 @@ mod tests {
 
     use anyhow::Result;
     use nix::mount::MsFlags;
-    use oci_spec::runtime::LinuxBuilder;
+    use oci_spec::runtime::{LinuxBuilder, MountBuilder, SpecBuilder};
 
     use crate::rootfs::RootFS;
     use crate::syscall::test::{MountArgs, TestHelperSyscall};
+
+    #[test]
+    fn test_prepare_rootfs_preserves_ptmx_only_for_bind_mounted_dev() -> Result<()> {
+        for (dest, typ, preserve) in [
+            ("/dev", "bind", true),
+            ("/dev", "tmpfs", false),
+            ("/dev/pts", "bind", false),
+        ] {
+            let root = tempfile::tempdir()?;
+            let source = tempfile::tempdir()?;
+            let mount = MountBuilder::default()
+                .destination(dest)
+                .typ(typ)
+                .source(source.path())
+                .build()?;
+            let spec = SpecBuilder::default().mounts(vec![mount]).build()?;
+
+            // Mount syscalls are mocked, so place the existing entry at the destination.
+            std::fs::create_dir(root.path().join("dev"))?;
+            let ptmx = root.path().join("dev/ptmx");
+            std::fs::write(&ptmx, b"existing")?;
+
+            RootFS::new().prepare_rootfs(&spec, root.path(), false, false)?;
+            assert_eq!(ptmx.is_file(), preserve, "{typ} on {dest}");
+        }
+        Ok(())
+    }
 
     // helper function for adjust_root_mount_propagation unit tests
     fn assert_root_mount_propagation(
