@@ -121,14 +121,16 @@ impl PathBufExt for Path {
 }
 
 pub fn parse_env(envs: &[String]) -> HashMap<String, String> {
-    envs.iter()
-        .filter_map(|e| {
-            let mut split = e.split('=');
+    parse_env_list(envs).into_iter().collect()
+}
 
-            split.next().map(|key| {
-                let value = split.collect::<Vec<&str>>().join("=");
-                (key.into(), value)
-            })
+/// Like [`parse_env`], but keeps the order of the variables and the ones that
+/// are set more than once.
+pub(crate) fn parse_env_list(envs: &[String]) -> Vec<(String, String)> {
+    envs.iter()
+        .map(|e| {
+            let (key, value) = e.split_once('=').unwrap_or((e, ""));
+            (key.to_owned(), value.to_owned())
         })
         .collect()
 }
@@ -479,6 +481,24 @@ mod tests {
         assert_eq!(env_output.get_key_value(&key), Some((&key, &value)));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_env_list() {
+        let envs = ["B=1", "A=x=y", "B=2", "EMPTY=", "NO_VALUE"].map(String::from);
+
+        let want = [
+            ("B", "1"),
+            ("A", "x=y"),
+            ("B", "2"),
+            ("EMPTY", ""),
+            ("NO_VALUE", ""),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        assert_eq!(parse_env_list(&envs), want);
+
+        // The last value wins when the variables are collected into a map.
+        assert_eq!(parse_env(&envs).get("B"), Some(&"2".to_owned()));
     }
 
     #[test]
