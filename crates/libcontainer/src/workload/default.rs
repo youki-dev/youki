@@ -84,18 +84,18 @@ pub fn get_executor() -> Box<dyn Executor> {
 fn get_executable_path(name: &str, path_var: &str) -> Result<PathBuf, ExecutorValidationError> {
     // Docker matches runc's error text to distinguish a missing command (127)
     // from one that cannot be executed (126).
-    let invalid = |reason: &str| {
+    let exec_error = |reason: &str| {
         ExecutorValidationError::ArgValidationError(format!("exec: {name:?}: {reason}"))
     };
     if name.contains('/') {
         let path = PathBuf::from(name);
         return match is_executable(&path) {
             Ok(true) => Ok(path),
-            Ok(false) => Err(invalid("permission denied")),
+            Ok(false) => Err(exec_error("permission denied")),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                Err(invalid("no such file or directory"))
+                Err(exec_error("no such file or directory"))
             }
-            Err(err) => Err(invalid(&err.to_string())),
+            Err(err) => Err(exec_error(&err.to_string())),
         };
     }
     for path in path_var.split(':') {
@@ -105,7 +105,7 @@ fn get_executable_path(name: &str, path_var: &str) -> Result<PathBuf, ExecutorVa
             return Ok(potential_path);
         }
     }
-    Err(invalid("executable file not found in $PATH"))
+    Err(exec_error("executable file not found in $PATH"))
 }
 
 fn is_executable(path: &Path) -> std::result::Result<bool, std::io::Error> {
@@ -210,7 +210,10 @@ mod tests {
             tmp.path().join("b").join("cmd")
         );
         let err = get_executable_path("./cmd", &path_var).unwrap_err();
-        assert!(err.to_string().contains("no such file or directory"), "{err}");
+        assert!(
+            err.to_string().contains("no such file or directory"),
+            "{err}"
+        );
     }
 
     #[test]
