@@ -268,7 +268,11 @@ pub fn container_init_process(
         // that the container user cannot access.
         match unistd::chdir(ctx.process.cwd()) {
             std::result::Result::Ok(_) => false,
-            Err(nix::Error::EPERM) => true,
+            // The container user may have access to a directory that the user
+            // running youki does not, e.g. a volume owned by the container
+            // user. Try again after setting up the user. chdir(2) reports
+            // missing search permission as EACCES.
+            Err(nix::Error::EACCES | nix::Error::EPERM) => true,
             Err(e) => {
                 tracing::error!(?e, "failed to chdir");
                 return Err(InitProcessError::NixOther(e));
