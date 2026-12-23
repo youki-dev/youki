@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::fmt::FmtContext;
-use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, JsonFields, Writer};
+use tracing_subscriber::fmt::{FmtContext, FormattedFields};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
@@ -128,6 +128,7 @@ where
             subscriber
                 .with(
                     tracing_subscriber::fmt::layer()
+                        .fmt_fields(JsonFields::new())
                         .event_format(JsonFormatter)
                         .with_writer(std::io::stderr),
                 )
@@ -156,6 +157,7 @@ where
             subscriber
                 .with(
                     tracing_subscriber::fmt::layer()
+                        .fmt_fields(JsonFields::new())
                         .event_format(JsonFormatter)
                         .with_writer(file),
                 )
@@ -177,7 +179,7 @@ where
 {
     fn format_event(
         &self,
-        _ctx: &FmtContext<'_, S, N>,
+        ctx: &FmtContext<'_, S, N>,
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
@@ -212,6 +214,17 @@ where
             "target".to_owned(),
             Value::String(metadata.target().to_owned()),
         );
+
+        if let Some(span) = ctx.lookup_current() {
+            let mut span_map = Map::new();
+            if let Some(formatted) = span.extensions().get::<FormattedFields<N>>()
+                && let Ok(fields) = serde_json::from_str::<Map<String, Value>>(formatted.as_str())
+            {
+                span_map.extend(fields);
+            }
+            span_map.insert("name".to_owned(), Value::String(span.name().to_owned()));
+            root.insert("span".to_owned(), Value::Object(span_map));
+        }
 
         let line = serde_json::to_string(&Value::Object(root)).map_err(|_| fmt::Error)?;
 
@@ -437,6 +450,138 @@ mod tests {
             assert_eq!(
                 log_data.get("level").and_then(|v| v.as_str()),
                 Some("error")
+            );
+            assert!(log_data.get("span").is_none());
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_logfile_includes_current_span() -> Result<()> {
+        libcontainer::test_utils::test_in_child_process(|| {
+            let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
+            let log_file = Path::join(temp_dir.path(), "test_span.log");
+            let config = ObservabilityConfig {
+                log_file: Some(log_file.clone()),
+                log_format: Some(LOG_FORMAT_JSON.to_owned()),
+                ..Default::default()
+            };
+            init(config).map_err(|err| TestCallbackError::Other(err.into()))?;
+            let span = tracing::error_span!("handle_foreground", init_pid = 42, label = "demo");
+            let _guard = span.enter();
+            tracing::error!("inside span");
+            let data = std::fs::read_to_string(&log_file)
+                .map_err(|err| format!("failed to read the logfile: {err:?}"))?;
+            let log_data = serde_json::from_str::<serde_json::Value>(&data)
+                .map_err(|err| format!("failed to parse {data}: {err:?}"))?;
+            assert_eq!(
+                log_data.get("msg").and_then(|v| v.as_str()),
+                Some("inside span")
+            );
+            let span_data = log_data
+                .get("span")
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("expected span object in json log, got: {data}"));
+            assert_eq!(
+                span_data.get("name").and_then(|v| v.as_str()),
+                Some("handle_foreground")
+            );
+            assert_eq!(span_data.get("init_pid").and_then(|v| v.as_i64()), Some(42));
+            assert_eq!(
+                span_data.get("label").and_then(|v| v.as_str()),
+                Some("demo")
+            );
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_logfile_nested_spans_emits_current_span_only() -> Result<()> {
+        libcontainer::test_utils::test_in_child_process(|| {
+            let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
+            let log_file = Path::join(temp_dir.path(), "test_nested_span.log");
+            let config = ObservabilityConfig {
+                log_file: Some(log_file.clone()),
+                log_format: Some(LOG_FORMAT_JSON.to_owned()),
+                ..Default::default()
+            };
+            init(config).map_err(|err| TestCallbackError::Other(err.into()))?;
+            let outer = tracing::error_span!("outer_span", outer_key = "outer");
+            let _outer_guard = outer.enter();
+            let inner = tracing::error_span!("inner_span", inner_key = 7);
+            let _inner_guard = inner.enter();
+            tracing::error!("nested event");
+            let data = std::fs::read_to_string(&log_file)
+                .map_err(|err| format!("failed to read the logfile: {err:?}"))?;
+            let log_data = serde_json::from_str::<serde_json::Value>(&data)
+                .map_err(|err| format!("failed to parse {data}: {err:?}"))?;
+            let span_data = log_data
+                .get("span")
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("expected span object in json log, got: {data}"));
+            assert_eq!(
+                span_data.get("name").and_then(|v| v.as_str()),
+                Some("inner_span")
+            );
+            assert_eq!(span_data.get("inner_key").and_then(|v| v.as_i64()), Some(7));
+            assert!(span_data.get("outer_key").is_none());
+            assert!(log_data.get("spans").is_none());
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_logfile_span_edge_cases() -> Result<()> {
+        libcontainer::test_utils::test_in_child_process(|| {
+            let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
+            let log_file = Path::join(temp_dir.path(), "test_span_edges.log");
+            let config = ObservabilityConfig {
+                log_file: Some(log_file.clone()),
+                log_format: Some(LOG_FORMAT_JSON.to_owned()),
+                ..Default::default()
+            };
+            init(config).map_err(|err| TestCallbackError::Other(err.into()))?;
+            {
+                let empty_span = tracing::error_span!("empty_span");
+                let _guard = empty_span.enter();
+                tracing::error!("no fields");
+            }
+            {
+                let shadowed_span =
+                    tracing::error_span!("actual_span", name = "user_value", count = 3);
+                let _guard = shadowed_span.enter();
+                tracing::error!("shadowed name");
+            }
+            let data = std::fs::read_to_string(&log_file)
+                .map_err(|err| format!("failed to read the logfile: {err:?}"))?;
+            let lines: Vec<serde_json::Value> = data
+                .lines()
+                .map(|line| {
+                    serde_json::from_str(line)
+                        .map_err(|err| format!("failed to parse {line}: {err:?}"))
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            assert_eq!(lines.len(), 2, "expected 2 log lines, got: {data}");
+            let empty_span_obj = lines[0]["span"].as_object().expect("missing span object");
+            assert_eq!(empty_span_obj.len(), 1);
+            assert_eq!(
+                empty_span_obj.get("name").and_then(|v| v.as_str()),
+                Some("empty_span")
+            );
+            let shadowed_span_obj = lines[1]["span"].as_object().expect("missing span object");
+            assert_eq!(
+                shadowed_span_obj.get("name").and_then(|v| v.as_str()),
+                Some("actual_span")
+            );
+            assert_eq!(
+                shadowed_span_obj.get("count").and_then(|v| v.as_i64()),
+                Some(3)
             );
             Ok(())
         })?;
