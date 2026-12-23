@@ -4,7 +4,9 @@ use anyhow::{Context, Result, anyhow};
 use oci_spec::runtime::{ProcessBuilder, Spec, SpecBuilder};
 use test_framework::{Test, TestGroup, TestResult};
 
-use crate::tests::lifecycle::ContainerLifecycle;
+use crate::tests::lifecycle::{ContainerLifecycle, get_result_from_output};
+use crate::utils::kill_container_with_signal;
+use crate::utils::test_utils::{pause_container, resume_container};
 
 fn create_spec(args: &[&str]) -> Result<Spec> {
     let args_vec: Vec<String> = args.iter().map(|&a| a.into()).collect();
@@ -136,6 +138,52 @@ fn kill_start_container_test() -> TestResult {
     merge_test_results(kill_result, delete_result)
 }
 
+// SIGWINCH is ignored by default, so it does not stop the container.
+fn send_harmless_signal(container: &ContainerLifecycle) -> Result<()> {
+    let child =
+        kill_container_with_signal(container.get_id(), container.get_project_path(), "WINCH")?;
+    get_result_from_output(child.wait_with_output())
+}
+
+fn expect_passed(result: TestResult) -> Result<()> {
+    match result {
+        TestResult::Passed => Ok(()),
+        TestResult::Failed(err) => Err(err),
+        _ => Err(anyhow!("unexpected test result")),
+    }
+}
+
+// A signal that does not stop a created container must leave it startable.
+fn signal_created_container_test() -> TestResult {
+    let container = ContainerLifecycle::new();
+    let check = || -> Result<()> {
+        expect_passed(container.create_with_spec(create_spec(&["sleep", "30"])?))?;
+        send_harmless_signal(&container)?;
+        expect_passed(container.wait_for_state("created", Duration::from_secs(1)))?;
+        expect_passed(container.start())?;
+        expect_passed(container.wait_for_state("running", Duration::from_secs(1)))
+    };
+    let result = check().into();
+    merge_test_results(result, container.delete_force())
+}
+
+// A signal that does not stop a paused container must leave it resumable.
+fn signal_paused_container_test() -> TestResult {
+    let container = ContainerLifecycle::new();
+    let check = || -> Result<()> {
+        let (id, dir) = (container.get_id(), container.get_project_path());
+        expect_passed(container.create_with_spec(create_spec(&["sleep", "30"])?))?;
+        expect_passed(container.start())?;
+        get_result_from_output(pause_container(id, dir)?.wait_with_output())?;
+        send_harmless_signal(&container)?;
+        expect_passed(container.wait_for_state("paused", Duration::from_secs(1)))?;
+        get_result_from_output(resume_container(id, dir)?.wait_with_output())?;
+        expect_passed(container.wait_for_state("running", Duration::from_secs(1)))
+    };
+    let result = check().into();
+    merge_test_results(result, container.delete_force())
+}
+
 pub fn get_kill_test() -> TestGroup {
     let mut test_group = TestGroup::new("kill_container");
 
@@ -157,12 +205,22 @@ pub fn get_kill_test() -> TestGroup {
         "kill_start_container_test",
         Box::new(kill_start_container_test),
     );
+    let signal_created_container_test = Test::new(
+        "signal_created_container_test",
+        Box::new(signal_created_container_test),
+    );
+    let signal_paused_container_test = Test::new(
+        "signal_paused_container_test",
+        Box::new(signal_paused_container_test),
+    );
     test_group.add(vec![
         Box::new(kill_with_empty_id_test),
         Box::new(kill_non_existed_container),
         Box::new(kill_created_container_test),
         Box::new(kill_stopped_container_test),
         Box::new(kill_start_container_test),
+        Box::new(signal_created_container_test),
+        Box::new(signal_paused_container_test),
     ]);
     test_group
 }
