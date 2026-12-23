@@ -265,16 +265,24 @@ pub fn container_intermediate_process(
     Ok(())
 }
 
+// Only 1 counts as dumpable. prctl::get_dumpable() is also true for 2, which
+// set_id() can leave behind (fs.suid_dumpable), and /proc/<pid> is owned by root
+// in that state, as it is with 0.
+fn is_dumpable() -> Result<bool> {
+    // SAFETY: PR_GET_DUMPABLE takes no pointers and only reads process state
+    match unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } {
+        -1 => Err(IntermediateProcessError::Other(format!(
+            "failed to get dumpable state: {}",
+            nix::errno::Errno::last()
+        ))),
+        state => Ok(state == 1),
+    }
+}
+
 // An unprivileged parent needs a dumpable child to write its ID maps or time
 // offsets. Preserve the state the init process should inherit after the write.
 fn with_dumpable(f: impl FnOnce() -> Result<()>) -> Result<()> {
-    let was_dumpable = prctl::get_dumpable().map_err(|e| {
-        IntermediateProcessError::Other(format!(
-            "failed to get dumpable state: {}",
-            nix::errno::Errno::from_raw(e)
-        ))
-    })?;
-    if was_dumpable {
+    if is_dumpable()? {
         return f();
     }
 
@@ -398,13 +406,13 @@ mod tests {
         crate::test_utils::test_in_child_process(|| {
             prctl::set_dumpable(false).unwrap();
             let result = with_dumpable(|| {
-                assert!(prctl::get_dumpable().unwrap());
+                assert!(is_dumpable().unwrap());
                 Err(IntermediateProcessError::Other("request failed".into()))
             });
             assert!(
                 matches!(result, Err(IntermediateProcessError::Other(msg)) if msg == "request failed")
             );
-            assert!(!prctl::get_dumpable().unwrap());
+            assert!(!is_dumpable().unwrap());
             Ok(())
         })?;
         Ok(())
@@ -416,11 +424,11 @@ mod tests {
             for dumpable in [true, false] {
                 prctl::set_dumpable(dumpable).unwrap();
                 with_dumpable(|| {
-                    assert!(prctl::get_dumpable().unwrap());
+                    assert!(is_dumpable().unwrap());
                     Ok(())
                 })
                 .unwrap();
-                assert_eq!(prctl::get_dumpable().unwrap(), dumpable);
+                assert_eq!(is_dumpable().unwrap(), dumpable);
             }
             Ok(())
         })?;
