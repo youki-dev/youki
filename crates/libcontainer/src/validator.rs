@@ -131,6 +131,16 @@ impl Validator {
                   mount.destination()
               );
           });
+
+        for option in mounts
+            .iter()
+            .filter_map(|mount| mount.options().as_ref())
+            .flatten()
+        {
+            if option.contains('\0') {
+                return Err(ErrInvalidSpec::MountOptionNullByte(option.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -1492,5 +1502,24 @@ mod tests {
 
         // No devices at all is fine too.
         Validator::validate_resources(&LinuxResources::default()).unwrap();
+    }
+
+    #[test]
+    fn test_reject_mount_option_with_null_byte() {
+        use oci_spec::runtime::MountBuilder;
+
+        let mount = |opt: &str| {
+            MountBuilder::default()
+                .destination("/sys/fs/cgroup")
+                .typ("cgroup2")
+                .source("cgroup2")
+                .options(vec!["noexec".to_string(), opt.to_string()])
+                .build()
+                .unwrap()
+        };
+
+        Validator::validate_spec_for_mount_options(&[mount("nosuid")]).unwrap();
+        let err = Validator::validate_spec_for_mount_options(&[mount("nosuid\0")]).unwrap_err();
+        assert!(matches!(err, ErrInvalidSpec::MountOptionNullByte(_)));
     }
 }
