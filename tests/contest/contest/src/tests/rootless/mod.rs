@@ -7,9 +7,10 @@ use anyhow::{Context, Result, anyhow};
 use nix::libc;
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{ForkResult, fork, getegid, geteuid};
+use nix::unistd::{ForkResult, User, fork, getegid, geteuid};
 use oci_spec::runtime::{
-    LinuxNamespace, LinuxNamespaceType, LinuxTimeOffset, ProcessBuilder, Spec,
+    Linux, LinuxIdMapping, LinuxIdMappingBuilder, LinuxNamespace, LinuxNamespaceType,
+    LinuxTimeOffset, ProcessBuilder, Spec,
 };
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
@@ -75,6 +76,35 @@ fn create_spec() -> Result<Spec> {
     Ok(spec)
 }
 
+fn add_time_offsets(linux: &mut Linux) {
+    linux.namespaces_mut().get_or_insert_default().push(
+        LinuxNamespace::default()
+            .set_typ(LinuxNamespaceType::Time)
+            .to_owned(),
+    );
+    linux.set_time_offsets(Some(HashMap::from([(
+        "monotonic".to_owned(),
+        LinuxTimeOffset::default().set_secs(Some(1)).to_owned(),
+    )])));
+}
+
+// Returns the first of at least two consecutive gids that /etc/subgid gives the current user.
+fn subordinate_gid() -> Option<u32> {
+    let uid = geteuid();
+    let name = User::from_uid(uid).ok().flatten().map(|user| user.name);
+    let subgid = std::fs::read_to_string("/etc/subgid").ok()?;
+    subgid.lines().find_map(|line| {
+        let mut fields = line.trim().split(':');
+        let owner = fields.next()?;
+        if Some(owner) != name.as_deref() && owner != uid.to_string() {
+            return None;
+        }
+        let start = fields.next()?.parse().ok()?;
+        let count: u32 = fields.next()?.parse().ok()?;
+        (count >= 2).then_some(start)
+    })
+}
+
 fn create_start_test() -> TestResult {
     if let Some(reason) = missing_prerequisite() {
         return TestResult::Skipped(reason.to_string());
@@ -98,15 +128,7 @@ fn namespace_access_before_start() -> TestResult {
                 .to_owned(),
         );
         if with_time_offsets {
-            namespaces.push(
-                LinuxNamespace::default()
-                    .set_typ(LinuxNamespaceType::Time)
-                    .to_owned(),
-            );
-            linux.set_time_offsets(Some(HashMap::from([(
-                "monotonic".to_owned(),
-                LinuxTimeOffset::default().set_secs(Some(1)).to_owned(),
-            )])));
+            add_time_offsets(linux);
         }
 
         // Check access while init is waiting for start, before execve resets dumpability.
@@ -131,6 +153,41 @@ fn namespace_access_before_start() -> TestResult {
     TestResult::Passed
 }
 
+// Becoming a root whose gid differs from the caller's resets dumpability to fs.suid_dumpable.
+// If that is 2, /proc/<pid> is owned by root, as it is with 0, and the runtime has to make the
+// process dumpable again before it can write the time offsets.
+fn time_offsets_with_subordinate_root_gid() -> TestResult {
+    if let Some(reason) = missing_prerequisite() {
+        return TestResult::Skipped(reason.to_string());
+    }
+    if which::which("newuidmap").is_err() || which::which("newgidmap").is_err() {
+        return TestResult::Skipped("needs newuidmap and newgidmap".to_string());
+    }
+    let Some(gid) = subordinate_gid() else {
+        return TestResult::Skipped("needs a subordinate gid range".to_string());
+    };
+
+    let mut spec = Spec::rootless(geteuid().as_raw(), getegid().as_raw());
+    let linux = spec.linux_mut().as_mut().unwrap();
+    // youki uses newgidmap only for more than one mapping
+    let gid_mappings: Vec<LinuxIdMapping> = test_result!(
+        (0..2)
+            .map(|id| {
+                LinuxIdMappingBuilder::default()
+                    .container_id(id)
+                    .host_id(gid + id)
+                    .size(1u32)
+                    .build()
+                    .context("failed to build gid mapping")
+            })
+            .collect()
+    );
+    linux.set_gid_mappings(Some(gid_mappings));
+    add_time_offsets(linux);
+
+    test_outside_container(&spec, &|data| check_container_created(&data).into())
+}
+
 pub fn get_rootless_test() -> TestGroup {
     let mut test_group = TestGroup::new("rootless");
     test_group.set_rootless();
@@ -139,7 +196,15 @@ pub fn get_rootless_test() -> TestGroup {
         "namespace_access_before_start",
         Box::new(namespace_access_before_start),
     );
-    test_group.add(vec![Box::new(test), Box::new(namespace_access)]);
+    let subordinate_root_gid = Test::new(
+        "time_offsets_with_subordinate_root_gid",
+        Box::new(time_offsets_with_subordinate_root_gid),
+    );
+    test_group.add(vec![
+        Box::new(test),
+        Box::new(namespace_access),
+        Box::new(subordinate_root_gid),
+    ]);
     test_group
 }
 
