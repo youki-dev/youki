@@ -5,8 +5,10 @@ use std::convert::TryFrom;
 use nix::sys::signal::Signal as NixSignal;
 
 /// POSIX Signal
+///
+/// Stored as a number because [`NixSignal`] has no real-time signals.
 #[derive(Debug)]
-pub struct Signal(NixSignal);
+pub struct Signal(i32);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignalError<T> {
@@ -20,38 +22,42 @@ impl TryFrom<&str> for Signal {
     fn try_from(s: &str) -> Result<Self, Self::Error> {
         use NixSignal::*;
 
-        Ok(Signal(match s.to_ascii_uppercase().as_str() {
-            "1" | "HUP" | "SIGHUP" => SIGHUP,
-            "2" | "INT" | "SIGINT" => SIGINT,
-            "3" | "QUIT" | "SIGQUIT" => SIGQUIT,
-            "4" | "ILL" | "SIGILL" => SIGILL,
-            "5" | "BUS" | "SIGBUS" => SIGBUS,
-            "6" | "ABRT" | "IOT" | "SIGABRT" | "SIGIOT" => SIGABRT,
-            "7" | "TRAP" | "SIGTRAP" => SIGTRAP,
-            "8" | "FPE" | "SIGFPE" => SIGFPE,
-            "9" | "KILL" | "SIGKILL" => SIGKILL,
-            "10" | "USR1" | "SIGUSR1" => SIGUSR1,
-            "11" | "SEGV" | "SIGSEGV" => SIGSEGV,
-            "12" | "USR2" | "SIGUSR2" => SIGUSR2,
-            "13" | "PIPE" | "SIGPIPE" => SIGPIPE,
-            "14" | "ALRM" | "SIGALRM" => SIGALRM,
-            "15" | "TERM" | "SIGTERM" => SIGTERM,
-            "16" | "STKFLT" | "SIGSTKFLT" => SIGSTKFLT,
-            "17" | "CHLD" | "SIGCHLD" => SIGCHLD,
-            "18" | "CONT" | "SIGCONT" => SIGCONT,
-            "19" | "STOP" | "SIGSTOP" => SIGSTOP,
-            "20" | "TSTP" | "SIGTSTP" => SIGTSTP,
-            "21" | "TTIN" | "SIGTTIN" => SIGTTIN,
-            "22" | "TTOU" | "SIGTTOU" => SIGTTOU,
-            "23" | "URG" | "SIGURG" => SIGURG,
-            "24" | "XCPU" | "SIGXCPU" => SIGXCPU,
-            "25" | "XFSZ" | "SIGXFSZ" => SIGXFSZ,
-            "26" | "VTALRM" | "SIGVTALRM" => SIGVTALRM,
-            "27" | "PROF" | "SIGPROF" => SIGPROF,
-            "28" | "WINCH" | "SIGWINCH" => SIGWINCH,
-            "29" | "IO" | "SIGIO" => SIGIO,
-            "30" | "PWR" | "SIGPWR" => SIGPWR,
-            "31" | "SYS" | "SIGSYS" => SIGSYS,
+        if let Ok(number) = s.parse::<i32>() {
+            return Signal::try_from(number).map_err(|_| SignalError::InvalidSignal(s.to_string()));
+        }
+
+        Ok(Signal::from(match s.to_ascii_uppercase().as_str() {
+            "HUP" | "SIGHUP" => SIGHUP,
+            "INT" | "SIGINT" => SIGINT,
+            "QUIT" | "SIGQUIT" => SIGQUIT,
+            "ILL" | "SIGILL" => SIGILL,
+            "BUS" | "SIGBUS" => SIGBUS,
+            "ABRT" | "IOT" | "SIGABRT" | "SIGIOT" => SIGABRT,
+            "TRAP" | "SIGTRAP" => SIGTRAP,
+            "FPE" | "SIGFPE" => SIGFPE,
+            "KILL" | "SIGKILL" => SIGKILL,
+            "USR1" | "SIGUSR1" => SIGUSR1,
+            "SEGV" | "SIGSEGV" => SIGSEGV,
+            "USR2" | "SIGUSR2" => SIGUSR2,
+            "PIPE" | "SIGPIPE" => SIGPIPE,
+            "ALRM" | "SIGALRM" => SIGALRM,
+            "TERM" | "SIGTERM" => SIGTERM,
+            "STKFLT" | "SIGSTKFLT" => SIGSTKFLT,
+            "CHLD" | "SIGCHLD" => SIGCHLD,
+            "CONT" | "SIGCONT" => SIGCONT,
+            "STOP" | "SIGSTOP" => SIGSTOP,
+            "TSTP" | "SIGTSTP" => SIGTSTP,
+            "TTIN" | "SIGTTIN" => SIGTTIN,
+            "TTOU" | "SIGTTOU" => SIGTTOU,
+            "URG" | "SIGURG" => SIGURG,
+            "XCPU" | "SIGXCPU" => SIGXCPU,
+            "XFSZ" | "SIGXFSZ" => SIGXFSZ,
+            "VTALRM" | "SIGVTALRM" => SIGVTALRM,
+            "PROF" | "SIGPROF" => SIGPROF,
+            "WINCH" | "SIGWINCH" => SIGWINCH,
+            "IO" | "SIGIO" => SIGIO,
+            "PWR" | "SIGPWR" => SIGPWR,
+            "SYS" | "SIGSYS" => SIGSYS,
             _ => return Err(SignalError::InvalidSignal(s.to_string())),
         }))
     }
@@ -61,20 +67,23 @@ impl TryFrom<i32> for Signal {
     type Error = SignalError<i32>;
 
     fn try_from(value: i32) -> Result<Self, Self::Error> {
-        NixSignal::try_from(value)
-            .map_err(|_| SignalError::InvalidSignal(value))
-            .map(Signal)
+        // 0 sends no signal, but kill(2) still checks that the process exists.
+        if (0..=libc::SIGRTMAX()).contains(&value) {
+            Ok(Signal(value))
+        } else {
+            Err(SignalError::InvalidSignal(value))
+        }
     }
 }
 
 impl From<NixSignal> for Signal {
     fn from(s: NixSignal) -> Self {
-        Signal(s)
+        Signal(s as i32)
     }
 }
 
 impl Signal {
-    pub(crate) fn into_raw(self) -> NixSignal {
+    pub(crate) fn into_raw(self) -> i32 {
         self.0
     }
 }
@@ -90,46 +99,68 @@ mod tests {
     #[test]
     fn test_conversion_from_string() {
         let mut test_sets = HashMap::new();
-        test_sets.insert(SIGHUP, vec!["1", "HUP", "SIGHUP"]);
-        test_sets.insert(SIGINT, vec!["2", "INT", "SIGINT"]);
-        test_sets.insert(SIGQUIT, vec!["3", "QUIT", "SIGQUIT"]);
-        test_sets.insert(SIGILL, vec!["4", "ILL", "SIGILL"]);
-        test_sets.insert(SIGBUS, vec!["5", "BUS", "SIGBUS"]);
-        test_sets.insert(SIGABRT, vec!["6", "ABRT", "IOT", "SIGABRT", "SIGIOT"]);
-        test_sets.insert(SIGTRAP, vec!["7", "TRAP", "SIGTRAP"]);
-        test_sets.insert(SIGFPE, vec!["8", "FPE", "SIGFPE"]);
-        test_sets.insert(SIGKILL, vec!["9", "KILL", "SIGKILL"]);
-        test_sets.insert(SIGUSR1, vec!["10", "USR1", "SIGUSR1"]);
-        test_sets.insert(SIGSEGV, vec!["11", "SEGV", "SIGSEGV"]);
-        test_sets.insert(SIGUSR2, vec!["12", "USR2", "SIGUSR2"]);
-        test_sets.insert(SIGPIPE, vec!["13", "PIPE", "SIGPIPE"]);
-        test_sets.insert(SIGALRM, vec!["14", "ALRM", "SIGALRM"]);
-        test_sets.insert(SIGTERM, vec!["15", "TERM", "SIGTERM"]);
-        test_sets.insert(SIGSTKFLT, vec!["16", "STKFLT", "SIGSTKFLT"]);
-        test_sets.insert(SIGCHLD, vec!["17", "CHLD", "SIGCHLD"]);
-        test_sets.insert(SIGCONT, vec!["18", "CONT", "SIGCONT"]);
-        test_sets.insert(SIGSTOP, vec!["19", "STOP", "SIGSTOP"]);
-        test_sets.insert(SIGTSTP, vec!["20", "TSTP", "SIGTSTP"]);
-        test_sets.insert(SIGTTIN, vec!["21", "TTIN", "SIGTTIN"]);
-        test_sets.insert(SIGTTOU, vec!["22", "TTOU", "SIGTTOU"]);
-        test_sets.insert(SIGURG, vec!["23", "URG", "SIGURG"]);
-        test_sets.insert(SIGXCPU, vec!["24", "XCPU", "SIGXCPU"]);
-        test_sets.insert(SIGXFSZ, vec!["25", "XFSZ", "SIGXFSZ"]);
-        test_sets.insert(SIGVTALRM, vec!["26", "VTALRM", "SIGVTALRM"]);
-        test_sets.insert(SIGPROF, vec!["27", "PROF", "SIGPROF"]);
-        test_sets.insert(SIGWINCH, vec!["28", "WINCH", "SIGWINCH"]);
-        test_sets.insert(SIGIO, vec!["29", "IO", "SIGIO"]);
-        test_sets.insert(SIGPWR, vec!["30", "PWR", "SIGPWR"]);
-        test_sets.insert(SIGSYS, vec!["31", "SYS", "SIGSYS"]);
+        test_sets.insert(SIGHUP, vec!["HUP", "SIGHUP"]);
+        test_sets.insert(SIGINT, vec!["INT", "SIGINT"]);
+        test_sets.insert(SIGQUIT, vec!["QUIT", "SIGQUIT"]);
+        test_sets.insert(SIGILL, vec!["ILL", "SIGILL"]);
+        test_sets.insert(SIGBUS, vec!["BUS", "SIGBUS"]);
+        test_sets.insert(SIGABRT, vec!["ABRT", "IOT", "SIGABRT", "SIGIOT"]);
+        test_sets.insert(SIGTRAP, vec!["TRAP", "SIGTRAP"]);
+        test_sets.insert(SIGFPE, vec!["FPE", "SIGFPE"]);
+        test_sets.insert(SIGKILL, vec!["KILL", "SIGKILL"]);
+        test_sets.insert(SIGUSR1, vec!["USR1", "SIGUSR1"]);
+        test_sets.insert(SIGSEGV, vec!["SEGV", "SIGSEGV"]);
+        test_sets.insert(SIGUSR2, vec!["USR2", "SIGUSR2"]);
+        test_sets.insert(SIGPIPE, vec!["PIPE", "SIGPIPE"]);
+        test_sets.insert(SIGALRM, vec!["ALRM", "SIGALRM"]);
+        test_sets.insert(SIGTERM, vec!["TERM", "SIGTERM"]);
+        test_sets.insert(SIGSTKFLT, vec!["STKFLT", "SIGSTKFLT"]);
+        test_sets.insert(SIGCHLD, vec!["CHLD", "SIGCHLD"]);
+        test_sets.insert(SIGCONT, vec!["CONT", "SIGCONT"]);
+        test_sets.insert(SIGSTOP, vec!["STOP", "SIGSTOP"]);
+        test_sets.insert(SIGTSTP, vec!["TSTP", "SIGTSTP"]);
+        test_sets.insert(SIGTTIN, vec!["TTIN", "SIGTTIN"]);
+        test_sets.insert(SIGTTOU, vec!["TTOU", "SIGTTOU"]);
+        test_sets.insert(SIGURG, vec!["URG", "SIGURG"]);
+        test_sets.insert(SIGXCPU, vec!["XCPU", "SIGXCPU"]);
+        test_sets.insert(SIGXFSZ, vec!["XFSZ", "SIGXFSZ"]);
+        test_sets.insert(SIGVTALRM, vec!["VTALRM", "SIGVTALRM"]);
+        test_sets.insert(SIGPROF, vec!["PROF", "SIGPROF"]);
+        test_sets.insert(SIGWINCH, vec!["WINCH", "SIGWINCH"]);
+        test_sets.insert(SIGIO, vec!["IO", "SIGIO"]);
+        test_sets.insert(SIGPWR, vec!["PWR", "SIGPWR"]);
+        test_sets.insert(SIGSYS, vec!["SYS", "SIGSYS"]);
         for (signal, strings) in test_sets {
             for s in strings {
-                assert_eq!(signal, Signal::try_from(s).unwrap().into_raw());
+                assert_eq!(signal as i32, Signal::try_from(s).unwrap().into_raw());
             }
         }
     }
 
     #[test]
+    fn test_conversion_from_number() {
+        for signal in NixSignal::iterator() {
+            let number = (signal as i32).to_string();
+            assert_eq!(
+                signal as i32,
+                Signal::try_from(number.as_str()).unwrap().into_raw()
+            );
+        }
+        // no signal, and real-time signals
+        for number in [0, 34, 37, libc::SIGRTMAX()] {
+            assert_eq!(
+                number,
+                Signal::try_from(number.to_string().as_str())
+                    .unwrap()
+                    .into_raw()
+            );
+        }
+    }
+
+    #[test]
     fn test_conversion_from_string_should_be_failed() {
-        assert!(Signal::try_from("invalid").is_err())
+        for s in ["invalid", "", "-1", "65"] {
+            assert!(Signal::try_from(s).is_err(), "{s}");
+        }
     }
 }
