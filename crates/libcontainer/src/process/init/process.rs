@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
@@ -147,6 +148,8 @@ pub fn container_init_process(
         if let Some(kernel_params) = ctx.linux.sysctl() {
             sysctl(kernel_params)?;
         }
+
+        create_cwd(ctx.process.cwd())?;
     }
 
     // Setup console AFTER reopen_dev_null (for init) or at start (for exec).
@@ -1055,6 +1058,30 @@ fn configure_container_network_devices(
     }
 
     Ok(())
+}
+
+// Creates the cwd of the container process if it does not exist, as runc and crun do.
+// This must run after pivot_root, so that the path is resolved inside the container,
+// and before the rootfs is made read-only.
+fn create_cwd(cwd: &Path) -> Result<()> {
+    if cwd.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    match fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(cwd)
+    {
+        // Only the container user may have access to the cwd. The chdir after
+        // setting up the user reports the error if that is not the case.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Err(err) => {
+            tracing::error!(?err, ?cwd, "failed to create cwd");
+            Err(InitProcessError::Io(err))
+        }
+        std::result::Result::Ok(()) => Ok(()),
+    }
 }
 
 // verifyCwd ensures that the current directory is actually inside the mount
