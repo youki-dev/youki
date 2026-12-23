@@ -56,6 +56,7 @@ fn main() {
         }
         "process_capabilities" => tests::validate_process_capabilities(&spec),
         "process" => tests::validate_process(&spec),
+        "process_env_order" => tests::validate_process_env_order(&spec),
         "process_user" => tests::validate_process_user(&spec),
         "process_rlimits" => tests::validate_process_rlimits(&spec),
         "no_pivot" => tests::validate_rootfs(),

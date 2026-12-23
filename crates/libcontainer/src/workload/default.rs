@@ -94,7 +94,9 @@ fn get_executable_path(name: &str, env: &[String]) -> Result<PathBuf, ExecutorVa
         };
     }
 
-    let Some(path_var) = env.iter().find_map(|var| var.strip_prefix("PATH=")) else {
+    // If PATH is set more than once, the container gets the last one.
+    let last_path = env.iter().rev().find_map(|var| var.strip_prefix("PATH="));
+    let Some(path_var) = last_path else {
         tracing::error!("PATH environment variable is not set");
         return Err(ExecutorValidationError::ArgValidationError(
             "PATH environment variable is not set".into(),
@@ -159,9 +161,11 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::{env, thread};
 
+    use oci_spec::runtime::{ProcessBuilder, SpecBuilder};
     use serial_test::serial;
 
     use super::*;
+    use crate::workload::sort_environ;
 
     #[test]
     fn test_validate_without_path() {
@@ -278,6 +282,66 @@ mod tests {
                 "fallback, mode {mode:o}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_uses_last_path() {
+        let validate = |env: &[&str]| {
+            let process = ProcessBuilder::default()
+                .args(vec!["sh".to_owned()])
+                .env(env.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+                .build()
+                .unwrap();
+            let spec = SpecBuilder::default().process(process).build().unwrap();
+            get_executor().validate(&spec)
+        };
+
+        assert!(validate(&["PATH=/non-existent", "PATH=/usr/bin:/bin"]).is_ok());
+        assert!(validate(&["PATH=/usr/bin:/bin", "PATH=/non-existent"]).is_err());
+        assert!(validate(&["FOO=bar"]).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn test_sort_environ() {
+        let original_envs: HashMap<String, String> = env::vars().collect();
+
+        let env = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        let envs = [
+            env("TERM", "vt100"),
+            env("NEW_LINE", "\n"),
+            env("PATH", "/usr/bin:/bin"),
+            env("TERM", "xterm"),
+            env("EMPTY", ""),
+            env("A", "x=y"),
+            env("HOME", "/root"),
+        ];
+        let mut unsorted: HashMap<_, _> = envs.iter().cloned().collect();
+        unsorted.extend([env("NOT_IN_SPEC", "1")]);
+
+        // The order of a HashMap differs between instances, so repeat this.
+        for _ in 0..10 {
+            get_executor()
+                .setup_envs(unsorted.iter().map(|(k, v)| env(k, v)).collect())
+                .unwrap();
+            unsafe { sort_environ(&envs) };
+            assert_eq!(
+                env::vars().collect::<Vec<_>>(),
+                [
+                    env("NEW_LINE", "\n"),
+                    env("PATH", "/usr/bin:/bin"),
+                    env("TERM", "xterm"),
+                    env("EMPTY", ""),
+                    env("A", "x=y"),
+                    env("HOME", "/root"),
+                    env("NOT_IN_SPEC", "1"),
+                ]
+            );
+        }
+
+        // Replace the whole environment, so that no test variable is left.
+        get_executor().setup_envs(original_envs.clone()).unwrap();
+        assert_eq!(env::vars().collect::<HashMap<_, _>>(), original_envs);
     }
 
     #[test]
