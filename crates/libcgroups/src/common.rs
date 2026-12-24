@@ -144,7 +144,7 @@ impl AnyCgroupManager {
     }
 
     /// Sets whether the v2 manager tolerates permission errors when it creates
-    /// or joins the cgroup, and leaves the process in its parent cgroup.
+    /// the cgroup, and leaves the process in its parent cgroup.
     ///
     /// `with_rootless` sets this too, so call this after it to decide the two
     /// separately. The v1 and systemd managers ignore it.
