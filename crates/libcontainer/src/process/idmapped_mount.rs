@@ -74,15 +74,20 @@ pub(crate) fn mount_fd_request(mount: &SpecMount) -> Result<MountMsg> {
     let mount_options = parse_mount(mount).map_err(|err| {
         IdmappedMountError::InvalidRequest(format!("invalid idmapped mount options: {err}"))
     })?;
-    let uid_mappings = mount.uid_mappings().as_deref();
-    let gid_mappings = mount.gid_mappings().as_deref();
-    debug_assert_eq!(uid_mappings.is_some(), gid_mappings.is_some());
-    let userns_source = match uid_mappings.zip(gid_mappings) {
-        Some((uid_mappings, gid_mappings)) => MountIdMapUsernsSource::Mappings {
+    let userns_source = match (
+        mount.uid_mappings().as_deref(),
+        mount.gid_mappings().as_deref(),
+    ) {
+        (Some(uid_mappings), Some(gid_mappings)) => MountIdMapUsernsSource::Mappings {
             uid_mappings: uid_mappings.to_vec(),
             gid_mappings: gid_mappings.to_vec(),
         },
-        None => MountIdMapUsernsSource::ContainerUserns,
+        (None, None) => MountIdMapUsernsSource::ContainerUserns,
+        _ => {
+            return Err(IdmappedMountError::InvalidRequest(
+                "mount uid/gid mappings must be specified together".to_string(),
+            ));
+        }
     };
 
     Ok(MountMsg {
@@ -567,6 +572,34 @@ mod tests {
                 apply_idmap_recursively: false,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mount_fd_request_rejects_incomplete_mount_mappings() -> Result<()> {
+        let mapping = LinuxIdMappingBuilder::default()
+            .container_id(0_u32)
+            .host_id(1000_u32)
+            .size(1_u32)
+            .build()?;
+        let mount = MountBuilder::default()
+            .destination(PathBuf::from("/mnt"))
+            .typ("bind")
+            .source(PathBuf::from("/src"))
+            .options(vec!["bind".to_string(), "idmap".to_string()])
+            .build()?;
+
+        for (uid_mappings, gid_mappings) in
+            [(Some(vec![mapping]), None), (None, Some(vec![mapping]))]
+        {
+            let mut mount = mount.clone();
+            mount.set_uid_mappings(uid_mappings);
+            mount.set_gid_mappings(gid_mappings);
+            let err = mount_fd_request(&mount).unwrap_err();
+            assert!(
+                matches!(err, IdmappedMountError::InvalidRequest(msg) if msg == "mount uid/gid mappings must be specified together")
+            );
+        }
         Ok(())
     }
 
