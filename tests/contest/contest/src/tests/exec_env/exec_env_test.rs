@@ -154,14 +154,12 @@ fn test_env_from_process_json() -> TestResult {
             return TestResult::Failed(anyhow!("container start failed"));
         }
 
+        // A relative path with a slash does not need PATH in process.json.
         let process_json = json!({
             "terminal": false,
             "cwd": "/",
-            "args": ["/bin/printenv", "PROC_VAR"],
-            "env": [
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "PROC_VAR=from_process_json"
-            ],
+            "args": ["./bin/printenv", "PROC_VAR"],
+            "env": ["PROC_VAR=from_process_json"],
             "user": {
                 "uid": 0,
                 "gid": 0
