@@ -6,7 +6,6 @@
 //! asks the main process for the mount fd with `AskMountFd`. Mirrors runc's
 //! `goCreateMountSources` in `libcontainer/process_linux.go`.
 
-use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
@@ -145,7 +144,7 @@ impl MountFdService {
             // Main process -> worker: wait for the next mount request.
             for msg in request_rx {
                 let joined = mntns_joined.get_or_insert_with(|| {
-                    join_init_mount_namespace(syscall.as_ref(), init_pid)
+                    join_init_mount_namespace(syscall.as_ref(), &procfs, init_pid)
                         .map_err(|err| err.to_string())
                 });
                 let reply = match joined {
@@ -179,11 +178,20 @@ impl MountFdService {
 
 /// Resolves mount sources the way the init process sees them. Requires the
 /// calling thread to have run unshare(CLONE_FS) first.
-fn join_init_mount_namespace(syscall: &dyn Syscall, init_pid: Pid) -> Result<()> {
-    let mntns_path = format!("/proc/{}/ns/mnt", init_pid.as_raw());
-    let mntns = File::open(&mntns_path).map_err(|err| {
-        IdmappedMountError::JoinMountNamespace(format!("open {mntns_path}: {err}"))
-    })?;
+fn join_init_mount_namespace(
+    syscall: &dyn Syscall,
+    procfs: &ProcfsHandle,
+    init_pid: Pid,
+) -> Result<()> {
+    let mntns = procfs
+        .open_follow(
+            procfs_base_for_pid(init_pid)?,
+            "ns/mnt",
+            OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
+        )
+        .map_err(|err| {
+            IdmappedMountError::JoinMountNamespace(format!("open /proc/{init_pid}/ns/mnt: {err}"))
+        })?;
     syscall
         .set_ns(mntns.as_raw_fd(), CloneFlags::CLONE_NEWNS)
         .map_err(|err| IdmappedMountError::JoinMountNamespace(format!("setns: {err}")))?;
