@@ -49,6 +49,9 @@ pub fn container_intermediate_process(
 ) -> Result<()> {
     let (inter_sender, inter_receiver) = intermediate_chan;
     let (init_sender, init_receiver) = init_chan;
+    // Close our copies of the main process's senders before the first wait below. Otherwise this
+    // process keeps its own channel open and never sees EOF if the main process dies.
+    close_main_ends(inter_sender, init_sender)?;
     let command = args.syscall.create_syscall();
     let spec = &args.spec;
     let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
@@ -172,15 +175,8 @@ pub fn container_intermediate_process(
 
             // We are inside the forked process here. The first thing we have to do
             // is to close any unused senders, since fork will make a dup for all
-            // the socket.
-            if let Err(err) = init_sender.close() {
-                tracing::error!(?err, "failed to close receiver in init process");
-                return -1;
-            }
-            if let Err(err) = inter_sender.close() {
-                tracing::error!(?err, "failed to close sender in the intermediate process");
-                return -1;
-            }
+            // the socket. The main process's senders are already closed: the intermediate
+            // process did that before this clone, see `close_main_ends`.
             if let Err(err) = intermediate_main_sender.close() {
                 tracing::error!(
                     ?err,
@@ -226,6 +222,16 @@ pub fn container_intermediate_process(
         IntermediateProcessError::InitProcess(err)
     })?;
 
+    // The init process has its own copies of these two now.
+    init_main_sender.close().map_err(|err| {
+        tracing::error!("failed to close unused init main sender: {}", err);
+        err
+    })?;
+    init_receiver.close().map_err(|err| {
+        tracing::error!("failed to close unused init receiver: {}", err);
+        err
+    })?;
+
     // Close the exec_notify_fd in this process
     if let ContainerType::TenantContainer { exec_notify_fd } = args.container_type {
         close(exec_notify_fd).map_err(|err| {
@@ -246,13 +252,21 @@ pub fn container_intermediate_process(
         tracing::error!("failed to close unused main sender: {}", err);
         err
     })?;
-    init_main_sender.close().map_err(|err| {
-        tracing::error!("failed to close unused init main sender: {}", err);
-        err
-    })?;
+    Ok(())
+}
+
+/// Closes the intermediate process's copies of the main process's senders: `inter_sender`, the
+/// write end of the channel the intermediate process itself reads, and `init_sender`.
+///
+/// This has to happen before the first wait, so that the wait sees EOF if the main process dies,
+/// and before the init process is cloned, so that the init process does not inherit them.
+fn close_main_ends(
+    inter_sender: &channel::IntermediateSender,
+    init_sender: &channel::InitSender,
+) -> Result<()> {
     inter_sender.close().map_err(|err| {
         tracing::error!(
-            "failed to close sender in the intermediate process: {}",
+            "failed to close unused sender in the intermediate process: {}",
             err
         );
         err
@@ -261,7 +275,6 @@ pub fn container_intermediate_process(
         tracing::error!("failed to close unused init sender: {}", err);
         err
     })?;
-
     Ok(())
 }
 
@@ -393,6 +406,26 @@ mod tests {
     use procfs::process::Process;
 
     use super::*;
+
+    /// If the main process dies, the intermediate process must not wait for the mapping ack
+    /// forever: once its own copies of the senders are closed, the wait sees EOF.
+    #[test]
+    fn an_intermediate_whose_main_is_gone_ends_its_wait_for_the_mapping() -> Result<()> {
+        // Only the intermediate process's copies exist here, as if the main process had died.
+        let (inter_sender, mut inter_receiver) = channel::intermediate_channel()?;
+        let (init_sender, _init_receiver) = channel::init_channel()?;
+        close_main_ends(&inter_sender, &init_sender)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(inter_receiver.wait_for_mapping_ack().is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(true),
+            "the intermediate process still waits for an ack that nobody can send"
+        );
+        Ok(())
+    }
 
     #[test]
     fn permission_fallback_needs_rootless_and_nothing_asked() -> Result<()> {

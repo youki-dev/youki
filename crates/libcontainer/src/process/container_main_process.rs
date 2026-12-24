@@ -64,6 +64,23 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
                 tracing::error!(?ret, "failed to set name for child process");
                 return ret;
             }
+            // Neither the intermediate process nor the init process it clones reads from the
+            // main process's receivers. With the copies closed, a send to a dead main process
+            // fails instead of going nowhere.
+            if let Err(err) = intermediate_main_receiver.close() {
+                tracing::error!(
+                    ?err,
+                    "failed to close main receiver in the intermediate process"
+                );
+                return -1;
+            }
+            if let Err(err) = init_main_receiver.close() {
+                tracing::error!(
+                    ?err,
+                    "failed to close init main receiver in the intermediate process"
+                );
+                return -1;
+            }
 
             match container_intermediate_process::container_intermediate_process(
                 container_args,
@@ -116,6 +133,16 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
 
     let (mut inter_sender, inter_receiver) = inter_chan;
     let (mut init_sender, init_receiver) = init_chan;
+    // The main process never reads from these two. Close them before the first wait, so that a
+    // send to a process that is gone fails.
+    inter_receiver.close().map_err(|err| {
+        tracing::error!("failed to close intermediate process receiver: {}", err);
+        err
+    })?;
+    init_receiver.close().map_err(|err| {
+        tracing::error!("failed to close init process receiver: {}", err);
+        err
+    })?;
 
     // If creating a container with new user namespace, the intermediate process will ask
     // the main process to set up uid and gid mapping, once the intermediate
@@ -234,17 +261,6 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
     tracing::debug!("init pid is {:?}", init_pid);
 
     // Close the receiver ends to avoid leaking file descriptors.
-
-    inter_receiver.close().map_err(|err| {
-        tracing::error!("failed to close intermediate process receiver: {}", err);
-        err
-    })?;
-
-    init_receiver.close().map_err(|err| {
-        tracing::error!("failed to close init process receiver: {}", err);
-        err
-    })?;
-
     intermediate_main_receiver.close().map_err(|err| {
         tracing::error!("failed to close intermediate main receiver: {}", err);
         err
