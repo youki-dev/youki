@@ -1,7 +1,5 @@
-use std::os::fd::FromRawFd;
-
 use libcgroups::common::{CgroupManager, ControllerOpt};
-use nix::unistd::{Gid, Pid, Uid, close, getpid, write};
+use nix::unistd::{Gid, Pid, Uid, close, getpid};
 use oci_spec::runtime::{LinuxNamespace, LinuxNamespaceType, LinuxResources};
 
 use super::args::{ContainerArgs, ContainerType};
@@ -193,20 +191,7 @@ pub fn container_intermediate_process(
                 Err(e) => {
                     let error_report = format_error_chain(&e);
                     tracing::error!("failed to initialize container process: {error_report}");
-                    if let Err(err) = init_main_sender.exec_failed(error_report.clone()) {
-                        tracing::error!(?err, "failed sending error to main sender");
-                    }
-                    if let ContainerType::TenantContainer { exec_notify_fd } = args.container_type {
-                        let exec_notify_fd =
-                            unsafe { std::os::fd::OwnedFd::from_raw_fd(exec_notify_fd) };
-                        if let Err(err) = write(&exec_notify_fd, error_report.as_bytes()) {
-                            tracing::error!(?err, "failed to write to exec notify fd");
-                        }
-
-                        // After sending the error through the exec_notify_fd,
-                        // we need to explicitly close the pipe.
-                        drop(exec_notify_fd);
-                    }
+                    init_main_sender.report_init_error(error_report);
                     -1
                 }
             }
