@@ -1,6 +1,7 @@
 mod cap_test;
 mod cgroup_test;
 mod ignore_paused_test;
+mod json_log_test;
 mod mount_test;
 mod pid_file_test;
 mod preserve_fds_test;
@@ -65,6 +66,7 @@ pub fn get_exec_test() -> TestGroup {
         "capabilities_by_flag_test_case2",
         Box::new(cap_test::get_test_capabilities_by_flag_case2),
     );
+    let json_log_test = Test::new("json_log_test", Box::new(json_log_test::json_log_test));
     let mount_test = Test::new("mount_test", Box::new(mount_test::get_mount_test));
     let pid_file_test = Test::new("pid_file_test", Box::new(pid_file_test::pid_file_test));
 
@@ -80,6 +82,7 @@ pub fn get_exec_test() -> TestGroup {
         Box::new(some_capabilities_test),
         Box::new(capabilities_by_flag_test_case1),
         Box::new(capabilities_by_flag_test_case2),
+        Box::new(json_log_test),
         Box::new(mount_test),
         Box::new(pid_file_test),
     ]);

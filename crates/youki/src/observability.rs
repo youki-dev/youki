@@ -15,6 +15,8 @@ use tracing_subscriber::registry::LookupSpan;
 
 const LOG_FORMAT_TEXT: &str = "text";
 const LOG_FORMAT_JSON: &str = "json";
+pub(super) const COMMAND_ERROR_EVENT: &str = "youki.command_error";
+
 enum LogFormat {
     Text,
     Json,
@@ -51,6 +53,7 @@ fn detect_log_level(input: Option<String>, is_debug: bool) -> Result<Level> {
 
 #[derive(Debug, Default)]
 pub struct ObservabilityConfig {
+    pub is_exec: bool,
     pub log_debug_flag: bool,
     pub log_level: Option<String>,
     pub log_file: Option<PathBuf>,
@@ -62,6 +65,10 @@ pub struct ObservabilityConfig {
 impl From<&crate::Opts> for ObservabilityConfig {
     fn from(opts: &crate::Opts) -> Self {
         Self {
+            is_exec: matches!(
+                &opts.subcmd,
+                Some(crate::YoukiSubCommand::Common(cmd)) if matches!(cmd.as_ref(), liboci_cli::CommonCmd::Exec(_))
+            ),
             log_debug_flag: opts.global.debug,
             log_level: opts.youki_extend.log_level.to_owned(),
             log_file: opts.global.log.to_owned(),
@@ -76,6 +83,7 @@ where
     T: Into<ObservabilityConfig>,
 {
     let config = config.into();
+    let default_level = config.log_level.is_none() && !config.log_debug_flag;
     let level = detect_log_level(config.log_level, config.log_debug_flag)
         .with_context(|| "failed to parse log level")?;
     let log_level_filter = tracing_subscriber::filter::LevelFilter::from(level);
@@ -147,7 +155,9 @@ where
                 .map_err(|e| anyhow::anyhow!("failed to init logger: {}", e))?;
         }
         (Some(path), LogFormat::Json) => {
-            // Log file with JSON format
+            // Podman parses the entire exec log as one JSON object. Send only
+            // the final CLI error to this file unless verbose logs were requested.
+            let only_command_error = config.is_exec && (default_level || level == Level::ERROR);
             let file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -157,7 +167,10 @@ where
                 .with(
                     tracing_subscriber::fmt::layer()
                         .event_format(JsonFormatter)
-                        .with_writer(file),
+                        .with_writer(file)
+                        .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
+                            !only_command_error || meta.name() == COMMAND_ERROR_EVENT
+                        })),
                 )
                 .try_init()
                 .map_err(|e| anyhow::anyhow!("failed to init logger: {}", e))?;

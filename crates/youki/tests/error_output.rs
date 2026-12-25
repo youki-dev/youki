@@ -50,6 +50,38 @@ fn exec_error_with_log_file() {
 }
 
 #[test]
+fn exec_json_log_keeps_diagnostics_when_debug_is_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let log = dir.path().join("youki.log");
+    // A missing container produces both a library error and the CLI error.
+    let output = youki(&root, Some(&log), &["exec", "missing", "true"]);
+    assert_eq!(output.status.code(), Some(255));
+    let error: serde_json::Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    assert_eq!(error["level"], "error");
+    assert_eq!(error["target"], "youki");
+
+    let debug_log = dir.path().join("debug.log");
+    let output = youki(
+        &root,
+        Some(&debug_log),
+        &["--debug", "exec", "missing", "true"],
+    );
+    assert_eq!(output.status.code(), Some(255));
+    let data = fs::read_to_string(debug_log).unwrap();
+    assert!(
+        data.lines().any(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["level"] == "error"
+                && event["target"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("libcontainer::"))
+        }),
+        "log: {data}"
+    );
+}
+
+#[test]
 fn exec_error_without_log_file() {
     check_without_log_file(&["exec", INVALID_ID, "true"]);
 }

@@ -156,7 +156,7 @@ fn main() -> Result<()> {
 /// Logs the error, and also prints it to stderr when the log goes to a file
 /// (`--log`), as runc and crun do. Without `--log` the log is already stderr.
 fn report_error(e: &anyhow::Error, log_to_file: bool) {
-    tracing::error!("error in executing command: {:?}", e);
+    tracing::error!(name: observability::COMMAND_ERROR_EVENT, "error in executing command: {:?}", e);
     if log_to_file {
         eprintln!("Error: {e:?}");
     }
