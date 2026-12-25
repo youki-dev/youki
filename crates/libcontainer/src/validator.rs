@@ -237,6 +237,14 @@ impl Validator {
             if has_masked_paths || has_readonly_paths {
                 return Err(ErrInvalidSpec::SysEntriesWithoutMntNamespace);
             }
+
+            if spec
+                .linux()
+                .as_ref()
+                .is_some_and(|l| l.rootfs_propagation().is_some())
+            {
+                return Err(ErrInvalidSpec::RootfsPropagationWithoutMntNamespace);
+            }
         }
 
         Ok(())
@@ -769,6 +777,40 @@ mod tests {
             .build()
             .unwrap();
         assert!(Validator::validate_spec_for_mnt_namespace(&spec_with_mnt_and_readonly).is_ok());
+
+        let spec_no_mnt_with_slave = SpecBuilder::default()
+            .linux(
+                LinuxBuilder::default()
+                    .namespaces(vec![])
+                    .masked_paths(vec![])
+                    .readonly_paths(vec![])
+                    .rootfs_propagation("slave")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(matches!(
+            Validator::validate_spec_for_mnt_namespace(&spec_no_mnt_with_slave).unwrap_err(),
+            ErrInvalidSpec::RootfsPropagationWithoutMntNamespace
+        ));
+
+        let spec_with_mnt_and_slave = SpecBuilder::default()
+            .linux(
+                LinuxBuilder::default()
+                    .namespaces(vec![
+                        LinuxNamespaceBuilder::default()
+                            .typ(LinuxNamespaceType::Mount)
+                            .build()
+                            .unwrap(),
+                    ])
+                    .rootfs_propagation("slave")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(Validator::validate_spec_for_mnt_namespace(&spec_with_mnt_and_slave).is_ok());
     }
 
     #[test]
