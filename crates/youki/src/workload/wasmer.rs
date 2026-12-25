@@ -14,6 +14,14 @@ pub struct WasmerExecutor {}
 
 impl Executor for WasmerExecutor {
     fn exec(&self, spec: &Spec) -> Result<(), ExecutorError> {
+        self.exec_with_notify(spec, &mut || {})
+    }
+
+    fn exec_with_notify(
+        &self,
+        spec: &Spec,
+        notify_started: &mut dyn FnMut(),
+    ) -> Result<(), ExecutorError> {
         if !can_handle(spec) {
             return Err(ExecutorError::CantHandle(EXECUTOR_NAME));
         }
@@ -89,6 +97,12 @@ impl Executor for WasmerExecutor {
             ))
         })?;
 
+        if !start.ty(&store).params().is_empty() {
+            return Err(ExecutorError::Other(
+                "wasm _start must take no arguments".into(),
+            ));
+        }
+        notify_started();
         start.call(&mut store, &[]).map_err(|err| {
             if let Some(WasiError::Exit(exit_code)) = err
                 .source()
