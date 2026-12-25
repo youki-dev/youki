@@ -496,36 +496,17 @@ fn handle_mount_fd_request(
     init_sender: &mut channel::InitSender,
 ) -> Result<()> {
     // Init blocks until it gets a reply, so answer it even when failing.
-    let Some(service) = service else {
-        if let Err(send_err) =
-            init_sender.send_mount_fd_error("unexpected mount fd request".to_string())
-        {
-            tracing::warn!(?send_err, "failed to send mount fd error to init");
-        }
-        return Err(ProcessError::Channel(
-            channel::ChannelError::UnexpectedInitMessage(Box::new(Message::AskMountFd)),
-        ));
-    };
+    let result = service
+        .ok_or_else(|| {
+            IdmappedMountError::WorkerUnavailable("mount fd service is not running".to_string())
+        })
+        .and_then(|service| {
+            let request = expected_request.unwrap_or(Err(IdmappedMountError::UnexpectedRequest))?;
+            // Main process -> worker: block until the worker replies.
+            service.request_mount_fd(request)
+        });
 
-    let expected = match expected_request {
-        Some(Ok(expected)) => expected,
-        Some(Err(err)) => {
-            if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
-                tracing::warn!(?send_err, "failed to send mount fd error to init");
-            }
-            return Err(err.into());
-        }
-        None => {
-            let err = IdmappedMountError::UnexpectedRequest;
-            if let Err(send_err) = init_sender.send_mount_fd_error(format_error_chain(&err)) {
-                tracing::warn!(?send_err, "failed to send mount fd error to init");
-            }
-            return Err(err.into());
-        }
-    };
-
-    // Main process -> worker: block until the worker replies.
-    match service.request_mount_fd(expected) {
+    match result {
         Ok(mount_fd) => {
             // Main process -> init: send the fd over the init channel.
             init_sender.send_mount_fd_reply(mount_fd.as_raw_fd())?;
@@ -883,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_mount_fd_request_without_service_is_unexpected() -> Result<()> {
+    fn handle_mount_fd_request_without_service_reports_worker_unavailable() -> Result<()> {
         let (mut init_sender, mut init_receiver) = channel::init_channel()?;
         let expected_request = expected_mount_fd_request()?;
 
@@ -891,7 +872,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            ProcessError::Channel(channel::ChannelError::UnexpectedInitMessage(_))
+            ProcessError::IdmappedMount(IdmappedMountError::WorkerUnavailable(_))
         ));
         let reply_err = init_receiver.wait_for_mount_fd_reply().unwrap_err();
         assert!(matches!(reply_err, channel::ChannelError::MountFdError(_)));
