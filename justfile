@@ -68,6 +68,10 @@ test-contest *TESTNAME: youki-release contest
 test-contest-rootless *TESTNAME: youki-release contest
     ROOTLESS=1 {{ cwd }}/scripts/contest.sh {{ cwd }}/youki {{TESTNAME}}
 
+# Run the Wasm contest group with one engine (wasmer, wasmedge or wasmtime)
+test-wasm ENGINE:
+    {{ cwd }}/scripts/wasm_test.sh {{ ENGINE }}
+
 # validate rust oci integration tests on runc
 validate-contest-runc *TESTNAME: contest
     sudo RUNTIME_KIND="runc" {{ cwd }}/scripts/contest.sh runc {{TESTNAME}}

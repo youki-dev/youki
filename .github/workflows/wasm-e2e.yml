@@ -1,0 +1,54 @@
+name: Wasm executor E2E
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/wasm-e2e.yml'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'justfile'
+      - 'scripts/wasm_test.sh'
+      - 'crates/youki/Cargo.toml'
+      - 'crates/youki/src/workload/**'
+      - 'crates/youki/src/commands/run.rs'
+      - 'crates/libcontainer/src/workload/**'
+      - 'crates/libcontainer/src/process/init/**'
+      - 'tests/contest/contest/src/tests/mod.rs'
+      - 'tests/contest/contest/src/tests/wasm/**'
+      - 'tests/contest/test_framework/**'
+      - 'tools/wasm-sample/**'
+
+permissions:
+  contents: read
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [wasmer, wasmedge, wasmtime]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-wasip1
+          cache-key: ${{ matrix.engine }}
+      - uses: taiki-e/install-action@just
+      - name: Install build dependencies
+        run: sudo env PATH="$PATH" just ci-prepare
+      - name: Install WasmEdge dependencies
+        if: matrix.engine == 'wasmedge'
+        run: sudo apt-get install -y libzstd-dev
+      - name: Run Wasm workloads with ${{ matrix.engine }}
+        run: just test-wasm ${{ matrix.engine }}
