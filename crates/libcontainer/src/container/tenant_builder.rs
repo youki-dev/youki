@@ -317,7 +317,6 @@ impl TenantContainerBuilder {
                         tracing::debug!("inferred sub-cgroup path from landlord container: {s}")
                     }),
             },
-            process_label: self.process_label,
         };
 
         let (pid, foreground_pty_fd) = builder_impl.create()?;
@@ -415,11 +414,21 @@ impl TenantContainerBuilder {
         spec: &mut Spec,
         container: &Container,
     ) -> Result<(), LibcontainerError> {
-        let process = if let Some(process) = &self.process {
+        let mut process = if let Some(process) = &self.process {
             self.get_process(process)?
         } else {
             self.get_exec_process(spec)?
         };
+
+        let label = exec_selinux_label(
+            self.process.is_some().then_some(&process),
+            self.process_label.as_deref(),
+            spec.process()
+                .as_ref()
+                .and_then(|p| p.selinux_label().as_deref()),
+        );
+        Validator::validate_selinux_label(label.as_deref())?;
+        process.set_selinux_label(label);
 
         let container_pid = container.pid().ok_or(LibcontainerError::Other(
             "could not retrieve container init pid".into(),
@@ -626,6 +635,24 @@ impl TenantContainerBuilder {
             }
         }
     }
+}
+
+// With --process the label comes from the process file and --process-label is ignored, as in
+// runc; else --process-label. An empty or missing one falls back to the container's label.
+fn exec_selinux_label(
+    process_file: Option<&Process>,
+    process_label: Option<&str>,
+    container: Option<&str>,
+) -> Option<String> {
+    let requested = match process_file {
+        Some(process) => process.selinux_label().as_deref(),
+        None => process_label,
+    };
+    [requested, container]
+        .into_iter()
+        .flatten()
+        .find(|l| !l.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -1040,5 +1067,39 @@ mod tests {
         )?;
         assert_eq!(got, vec![want_ns(Ipc, "/proc/1/ns/ipc")]);
         Ok(())
+    }
+
+    #[test]
+    fn test_exec_selinux_label() {
+        let container = Some("container_t");
+        let file = |label: Option<&str>| {
+            let mut process = Process::default();
+            process.set_selinux_label(label.map(str::to_owned));
+            process
+        };
+        let (file_t, no_label, empty) = (file(Some("file_t")), file(None), file(Some("")));
+
+        // The process file wins over --process-label, as in runc.
+        assert_eq!(
+            exec_selinux_label(Some(&file_t), Some("cli_t"), container).as_deref(),
+            Some("file_t")
+        );
+        assert_eq!(
+            exec_selinux_label(Some(&no_label), Some("cli_t"), container).as_deref(),
+            container
+        );
+        assert_eq!(
+            exec_selinux_label(Some(&empty), None, container).as_deref(),
+            container
+        );
+        assert_eq!(
+            exec_selinux_label(None, Some("cli_t"), container).as_deref(),
+            Some("cli_t")
+        );
+        assert_eq!(
+            exec_selinux_label(None, Some(""), container).as_deref(),
+            container
+        );
+        assert_eq!(exec_selinux_label(None, None, None), None);
     }
 }
