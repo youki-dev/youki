@@ -2,6 +2,13 @@ use oci_spec::runtime::*;
 use rbpf::disassembler::disassemble;
 use rbpf::insn_builder::{Arch as RbpfArch, *};
 
+// allow access check: AND, JNE
+const ALLOW_CHECK_INSNS: i16 = 2;
+// deny access check: MOV, AND, JEQ
+const DENY_CHECK_INSNS: i16 = 3;
+// return the verdict: MOV, EXIT
+const RETURN_INSNS: i16 = 2;
+
 pub struct Program {
     prog: BpfCode,
 }
@@ -128,12 +135,13 @@ impl Program {
             instruction_count += 1;
         }
         if has_access {
-            // allow: clear covered bits, check remaining, return, exit
-            // deny: intersect undecided bits, check overlap, return, exit
-            instruction_count += if rule.allow() { 4 } else { 5 };
-        } else {
-            instruction_count += 2;
+            instruction_count += if rule.allow() {
+                ALLOW_CHECK_INSNS
+            } else {
+                DENY_CHECK_INSNS
+            };
         }
+        instruction_count += RETURN_INSNS;
 
         // if (R2 != dev_type) goto next rule
         let mut next_rule_offset = instruction_count - 1;
@@ -176,13 +184,12 @@ impl Program {
                     .set_imm((!access & 0x7) as i32)
                     .push();
 
-                next_rule_offset -= 2;
                 // if (R6 != 0) goto next rule
                 self.prog
                     .jump_conditional(Cond::NotEquals, Source::Imm)
                     .set_dst(6)
                     .set_imm(0)
-                    .set_off(next_rule_offset)
+                    .set_off(RETURN_INSNS)
                     .push();
             } else {
                 // a deny refuses if it covers a bit still undecided
@@ -199,13 +206,12 @@ impl Program {
                     .set_imm(access as i32)
                     .push();
 
-                next_rule_offset -= 3;
                 // if (R1 == 0) goto next rule
                 self.prog
                     .jump_conditional(Cond::Equals, Source::Imm)
                     .set_dst(1)
                     .set_imm(0)
-                    .set_off(next_rule_offset)
+                    .set_off(RETURN_INSNS)
                     .push();
             }
         }
