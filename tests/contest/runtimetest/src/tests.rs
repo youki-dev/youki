@@ -1828,6 +1828,51 @@ pub fn validate_tmpfs(spec: &Spec) {
     }
 }
 
+/// Checks in mountinfo that every tmpfs in the spec is read-only or writable as its "ro"
+/// option says.
+pub fn validate_tmpfs_readonly(spec: &Spec) {
+    let mounts = spec.mounts().as_deref().unwrap_or_default();
+    let mountinfo: Vec<MountInfo> = match Process::myself().and_then(|p| p.mountinfo()) {
+        std::result::Result::Ok(mi) => mi.into_iter().collect(),
+        Err(e) => {
+            eprintln!("failed to read mountinfo: {e}");
+            return;
+        }
+    };
+
+    for (i, mount) in mounts.iter().enumerate() {
+        if mount.typ().as_deref() != Some("tmpfs") {
+            continue;
+        }
+        let dest = mount.destination();
+        let readonly = mount
+            .options()
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|o| o == "ro");
+
+        // Mounts stacked on the same destination are listed in mountinfo in the order they
+        // were mounted, so the n-th spec mount on a destination is the n-th entry for it.
+        let nth = mounts[..i]
+            .iter()
+            .filter(|m| m.destination() == dest)
+            .count();
+        match mountinfo.iter().filter(|m| m.mount_point == *dest).nth(nth) {
+            // A mount refuses writes if either the mount or its superblock is read-only.
+            Some(info)
+                if (info.mount_options.contains_key("ro")
+                    || info.super_options.contains_key("ro"))
+                    == readonly => {}
+            Some(info) => eprintln!(
+                "mount #{nth} on {dest:?} has options {:?} and super options {:?}, expected readonly={readonly}",
+                info.mount_options, info.super_options
+            ),
+            None => eprintln!("mount #{nth} on {dest:?} not found in mountinfo"),
+        }
+    }
+}
+
 pub fn validate_mount_label(spec: &Spec) {
     let Some(label) = spec
         .linux()

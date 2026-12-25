@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::mem;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
 use nix::mount::MsFlags;
@@ -10,8 +12,43 @@ use super::symlink::Symlink;
 use super::utils::{default_devices, is_bind};
 use super::{Result, RootfsError};
 use crate::error::MissingSpecError;
-use crate::syscall::Syscall;
 use crate::syscall::syscall::create_syscall;
+use crate::syscall::{Syscall, linux};
+
+/// Mounts that were set up writable and still have to be made read-only.
+///
+/// A read-only tmpfs or /dev has to stay writable while the rootfs is set up, because devices,
+/// symlinks and submounts are still created in it. `RootFS::prepare_rootfs()` hands these mounts
+/// back, and the caller makes them read-only with `make_readonly()` once the setup is done.
+#[must_use = "the mounts stay writable until make_readonly() is called"]
+#[derive(Debug, Default)]
+pub struct PendingReadonly(Vec<OwnedFd>);
+
+impl PendingReadonly {
+    pub fn make_readonly(self, syscall: &dyn Syscall) -> Result<()> {
+        let mount_attr = linux::MountAttr {
+            attr_set: linux::MOUNT_ATTR_RDONLY,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        for fd in self.0 {
+            syscall
+                .mount_setattr(
+                    fd.as_fd(),
+                    Path::new(""),
+                    linux::AT_EMPTY_PATH,
+                    &mount_attr,
+                    mem::size_of::<linux::MountAttr>(),
+                )
+                .map_err(|err| {
+                    tracing::error!(?err, "failed to make a mount read-only");
+                    err
+                })?;
+        }
+        Ok(())
+    }
+}
 
 /// Holds information about rootfs
 pub struct RootFS {
@@ -42,7 +79,7 @@ impl RootFS {
         spec: &Spec,
         rootfs: &Path,
         cgroup_ns: bool,
-    ) -> Result<()> {
+    ) -> Result<PendingReadonly> {
         let flags = prepare_root_propagation(linux.rootfs_propagation().as_deref())?;
 
         self.syscall
@@ -81,12 +118,13 @@ impl RootFS {
             cgroup_ns,
         };
 
+        let mut pending_readonly = Vec::new();
         if let Some(mounts) = spec.mounts() {
             for mount in mounts {
-                mounter.setup_mount(mount, &global_options)?;
+                pending_readonly.extend(mounter.setup_mount(mount, &global_options)?);
             }
         }
-        Ok(())
+        Ok(PendingReadonly(pending_readonly))
     }
 
     pub fn prepare_rootfs(
@@ -95,11 +133,11 @@ impl RootFS {
         rootfs: &Path,
         bind_devices: bool,
         cgroup_ns: bool,
-    ) -> Result<()> {
+    ) -> Result<PendingReadonly> {
         tracing::debug!(?rootfs, "prepare rootfs");
         let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
 
-        self.mount_to_rootfs(linux, spec, rootfs, cgroup_ns)?;
+        let pending_readonly = self.mount_to_rootfs(linux, spec, rootfs, cgroup_ns)?;
 
         // A bind-mounted /dev already supplies the devices. Leave the source untouched.
         if spec.mounts().as_ref().is_some_and(|mounts| {
@@ -107,7 +145,7 @@ impl RootFS {
                 .iter()
                 .any(|m| m.destination() == Path::new("/dev") && is_bind(m))
         }) {
-            return Ok(());
+            return Ok(pending_readonly);
         }
 
         let symlinker = Symlink::new();
@@ -128,7 +166,7 @@ impl RootFS {
         }?;
 
         symlinker.setup_ptmx(rootfs)?;
-        Ok(())
+        Ok(pending_readonly)
     }
 
     /// Change propagation type of rootfs as specified in spec.
@@ -208,7 +246,8 @@ mod tests {
             let ptmx = root.path().join("dev/ptmx");
             std::fs::write(&ptmx, b"existing")?;
 
-            RootFS::new().prepare_rootfs(&spec, root.path(), false, false)?;
+            let _pending_readonly =
+                RootFS::new().prepare_rootfs(&spec, root.path(), false, false)?;
             assert_eq!(ptmx.is_file(), preserve, "{typ} on {dest}");
         }
         Ok(())
@@ -287,6 +326,34 @@ mod tests {
         )?;
         assert_root_mount_propagation(Some("rslave"), None)?;
         assert_root_mount_propagation(Some("rprivate"), None)
+    }
+
+    #[test]
+    fn test_pending_readonly_makes_mounts_readonly() -> Result<()> {
+        use super::PendingReadonly;
+        use crate::syscall::linux;
+
+        let tmp = tempfile::tempdir()?;
+        let fds = ["dev", "etc"]
+            .iter()
+            .map(|dir| {
+                let path = tmp.path().join(dir);
+                std::fs::create_dir(&path)?;
+                Ok(std::fs::File::open(path)?.into())
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let syscall = TestHelperSyscall::default();
+        PendingReadonly(fds).make_readonly(&syscall)?;
+
+        let setattr = syscall.get_mount_setattr_args();
+        assert_eq!(setattr.len(), 2);
+        for args in setattr {
+            assert_eq!(args.flags, linux::AT_EMPTY_PATH);
+            assert_eq!(args.attr_set, linux::MOUNT_ATTR_RDONLY);
+            assert_eq!(args.attr_clr, 0);
+        }
+        Ok(())
     }
 
     #[test]

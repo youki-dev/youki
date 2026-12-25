@@ -69,6 +69,7 @@ fn main() {
         "default_symlinks" => tests::validate_default_symlinks(&spec),
         "tmpcopyup" => tests::validate_tmpcopyup(&spec),
         "tmpfs" => tests::validate_tmpfs(&spec),
+        "tmpfs_readonly" => tests::validate_tmpfs_readonly(&spec),
         "mount_label" => tests::validate_mount_label(&spec),
         "cgroup_mount_label" => tests::validate_cgroup_mount_label(&spec),
         _ => eprintln!("error due to unexpected execute test name: {execute_test}"),
