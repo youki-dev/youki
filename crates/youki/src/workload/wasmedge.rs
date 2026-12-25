@@ -4,7 +4,7 @@ use libcontainer::oci_spec::runtime::Spec;
 use libcontainer::workload::{Executor, ExecutorError, ExecutorValidationError};
 use wasmedge_sdk::error::{CoreError, CoreExecutionError, WasmEdgeError};
 use wasmedge_sdk::wasi::WasiModule;
-use wasmedge_sdk::{Module, Store, Vm, params};
+use wasmedge_sdk::{ExternalInstanceType, Module, Store, Vm, params};
 
 const EXECUTOR_NAME: &str = "wasmedge";
 
@@ -13,6 +13,14 @@ pub struct WasmedgeExecutor {}
 
 impl Executor for WasmedgeExecutor {
     fn exec(&self, spec: &Spec) -> Result<(), ExecutorError> {
+        self.exec_with_notify(spec, &mut || {})
+    }
+
+    fn exec_with_notify(
+        &self,
+        spec: &Spec,
+        notify_started: &mut dyn FnMut(),
+    ) -> Result<(), ExecutorError> {
         if !can_handle(spec) {
             return Err(ExecutorError::CantHandle(EXECUTOR_NAME));
         }
@@ -21,7 +29,7 @@ impl Executor for WasmedgeExecutor {
 
         // parse wasi parameters
         let args = get_args(spec);
-        let mut cmd = args[0].clone();
+        let mut cmd = args.first().ok_or(ExecutorError::InvalidArg)?.clone();
         if let Some(stripped) = args[0].strip_prefix(std::path::MAIN_SEPARATOR) {
             cmd = stripped.to_string();
         }
@@ -47,10 +55,17 @@ impl Executor for WasmedgeExecutor {
         let module = Module::from_file(None, cmd).map_err(|err| {
             ExecutorError::Other(format!("failed to load wasm module: {:?}", err))
         })?;
+        if !matches!(module.get_export("_start"), Some(ExternalInstanceType::Func(ty)) if ty.args().is_empty())
+        {
+            return Err(ExecutorError::Other(
+                "expected a wasm _start function with no arguments".into(),
+            ));
+        }
         vm.register_module(Some("main"), module).map_err(|err| {
             ExecutorError::Other(format!("failed to register wasm module: {:?}", err))
         })?;
 
+        notify_started();
         vm.run_func(Some("main"), "_start", params!())
             .map_err(|err| match *err {
                 // This case indicates that the wasm code panicked.

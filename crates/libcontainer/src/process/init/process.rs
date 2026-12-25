@@ -473,6 +473,10 @@ pub fn container_init_process(
             );
             InitProcessError::Channel(err)
         })?;
+    if let ContainerType::TenantContainer { exec_notify_fd } = args.container_type {
+        // SAFETY: the init child owns its copy of the exec pipe's write end.
+        main_sender.set_exec_notify(unsafe { fs::File::from_raw_fd(exec_notify_fd) });
+    }
     main_sender.close().map_err(|err| {
         tracing::error!(?err, "failed to close down main sender in init process");
         InitProcessError::Channel(err)
@@ -513,10 +517,12 @@ pub fn container_init_process(
         Err(MissingSpecError::Args)?;
     }
 
-    args.executor.exec(ctx.spec).map_err(|err| {
-        tracing::error!(?err, "failed to execute payload");
-        err
-    })?;
+    args.executor
+        .exec_with_notify(ctx.spec, &mut || main_sender.exec_started())
+        .map_err(|err| {
+            tracing::error!(?err, "failed to execute payload");
+            err
+        })?;
 
     // Once the executor is executed without error, it should not return. For
     // example, the default executor is expected to call `exec` and replace the
