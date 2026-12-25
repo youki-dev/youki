@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
@@ -147,6 +148,8 @@ pub fn container_init_process(
         if let Some(kernel_params) = ctx.linux.sysctl() {
             sysctl(kernel_params)?;
         }
+
+        create_cwd(ctx.process.cwd())?;
     }
 
     // Setup console AFTER reopen_dev_null (for init) or at start (for exec).
@@ -1069,6 +1072,39 @@ fn configure_container_network_devices(
     Ok(())
 }
 
+// Creates the cwd of the container process if it does not exist, as runc and crun do.
+// This must run after pivot_root, so that the path is resolved inside the container,
+// and before the rootfs is made read-only.
+fn create_cwd(cwd: &Path) -> Result<()> {
+    // Without a mount namespace, a relative path is resolved outside of the rootfs.
+    if !cwd.is_absolute() {
+        return Ok(());
+    }
+
+    match fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(cwd)
+    {
+        // A cwd that only the container user can reach gives PermissionDenied, or
+        // AlreadyExists, e.g. if it is a symlink. The chdir before or after setting
+        // up the user reports the error if the cwd cannot be used.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => {
+            tracing::error!(?err, ?cwd, "failed to create cwd");
+            Err(InitProcessError::Io(err))
+        }
+        std::result::Result::Ok(()) => Ok(()),
+    }
+}
+
 // verifyCwd ensures that the current directory is actually inside the mount
 // namespace root of the current process.
 // Please refer to https://github.com/opencontainers/runc/security/advisories/GHSA-xr7r-f8xq-vfvv for more details.
@@ -1112,6 +1148,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use anyhow::Result;
@@ -1125,6 +1162,34 @@ mod tests {
     use super::*;
     use crate::syscall::syscall::create_syscall;
     use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
+
+    #[test]
+    fn test_create_cwd_without_access() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let private = tmp.path().join("private");
+        let dir = private.join("dir");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(&dir)?;
+        std::os::unix::fs::symlink(&dir, &link)?;
+
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+        let results = [create_cwd(&dir), create_cwd(&link)];
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_ignores_relative_path() -> Result<()> {
+        // Relative to the directory the tests run in, which stands for the host here.
+        let relative = Path::new("youki-relative-cwd/dir");
+        create_cwd(relative)?;
+        assert!(!relative.exists());
+        Ok(())
+    }
 
     #[test]
     fn test_reopen_dev_null_keeps_stdout_writable() -> Result<()> {
