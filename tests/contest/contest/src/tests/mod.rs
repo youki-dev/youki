@@ -62,3 +62,4 @@ pub mod tmpcopyup;
 pub mod tmpfs;
 pub mod uid_mappings;
 pub mod update;
+pub mod wasm;
