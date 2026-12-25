@@ -63,10 +63,9 @@ impl Program {
     u32 minor
     */
     // R2 <- type (lower 16 bit of u32 access_type at R1[0])
-    // R3 <- access (upper 16 bit of u32 access_type at R1[0])
+    // R3 <- access (upper 16 bit of u32 access_type at R1[0]); add_rule clears the decided bits
     // R4 <- major (u32 major at R1[4])
     // R5 <- minor (u32 minor at R1[8])
-    // R6 <- access bits still undecided (copy of R3)
     fn init(&mut self) {
         self.prog
             .load_x(MemSize::Word)
@@ -92,12 +91,6 @@ impl Program {
             .right_shift(Source::Imm, RbpfArch::X32)
             .set_imm(16)
             .set_dst(3)
-            .push();
-
-        self.prog
-            .mov(Source::Reg, RbpfArch::X32)
-            .set_dst(6)
-            .set_src(3)
             .push();
 
         self.prog
@@ -177,27 +170,27 @@ impl Program {
         if has_access {
             if rule.allow() {
                 // an allow clears the bits it covers and allows once none are left
-                // R6 &= !access (keep only the bits the rule does not cover)
+                // R3 &= !access (keep only the bits the rule does not cover)
                 self.prog
                     .bit_and(Source::Imm, RbpfArch::X32)
-                    .set_dst(6)
+                    .set_dst(3)
                     .set_imm((!access & 0x7) as i32)
                     .push();
 
-                // if (R6 != 0) goto next rule
+                // if (R3 != 0) goto next rule
                 self.prog
                     .jump_conditional(Cond::NotEquals, Source::Imm)
-                    .set_dst(6)
+                    .set_dst(3)
                     .set_imm(0)
                     .set_off(RETURN_INSNS)
                     .push();
             } else {
                 // a deny refuses if it covers a bit still undecided
-                // R1 = R6 & access (use R1 as a temp var)
+                // R1 = R3 & access (use R1 as a temp var)
                 self.prog
                     .mov(Source::Reg, RbpfArch::X32)
                     .set_dst(1)
-                    .set_src(6)
+                    .set_src(3)
                     .push();
 
                 self.prog
