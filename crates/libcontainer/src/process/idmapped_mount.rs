@@ -35,6 +35,8 @@ pub enum IdmappedMountError {
     JoinMountNamespace(String),
     #[error("failed to create user namespace for mount id-mappings: {0}")]
     CreateUserNamespace(String),
+    #[error("failed to open user namespace for idmapped mount: {0}")]
+    OpenUserNamespace(String),
     #[error("failed to open host procfs for idmapped mounts: {0}")]
     OpenHostProcfs(String),
     #[error("invalid idmapped mount request: {0}")]
@@ -418,7 +420,7 @@ fn open_user_namespace(procfs: &ProcfsHandle, pid: Pid) -> Result<OwnedFd> {
             OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
         )
         .map_err(|err| {
-            IdmappedMountError::CreateUserNamespace(format!("open /proc/{pid}/ns/user: {err}"))
+            IdmappedMountError::OpenUserNamespace(format!("open /proc/{pid}/ns/user: {err}"))
         })?;
     Ok(file.into())
 }
@@ -768,6 +770,15 @@ mod tests {
             "expected a user namespace fd, got {link:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn open_user_namespace_reports_open_error() {
+        let procfs = host_procfs();
+
+        let err = open_user_namespace(&procfs, Pid::from_raw(i32::MAX)).unwrap_err();
+
+        assert!(matches!(err, IdmappedMountError::OpenUserNamespace(_)));
     }
 
     #[test]
