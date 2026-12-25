@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use nix::mount::MsFlags;
-use oci_spec::runtime::{Linux, Spec};
+use oci_spec::runtime::{Linux, LinuxNamespaceType, Spec};
 
 use super::device::Device;
 use super::mount::{Mount, MountOptions};
@@ -43,23 +43,31 @@ impl RootFS {
         rootfs: &Path,
         cgroup_ns: bool,
     ) -> Result<()> {
-        let flags = prepare_root_propagation(linux.rootfs_propagation().as_deref())?;
-
-        self.syscall
-            .mount(None, Path::new("/"), None, flags, None)
-            .map_err(|err| {
-                tracing::error!(
-                    ?err,
-                    ?flags,
-                    "failed to change the mount propagation type of the root"
-                );
-
-                err
-            })?;
-
+        let has_mount_ns = linux.namespaces().as_ref().is_some_and(|namespaces| {
+            namespaces
+                .iter()
+                .any(|ns| ns.typ() == LinuxNamespaceType::Mount)
+        });
         let mounter = Mount::new();
 
-        mounter.make_parent_mount_private(rootfs)?;
+        // Without a mount namespace, these are the host's mounts. Don't change them.
+        if has_mount_ns {
+            let flags = prepare_root_propagation(linux.rootfs_propagation().as_deref())?;
+
+            self.syscall
+                .mount(None, Path::new("/"), None, flags, None)
+                .map_err(|err| {
+                    tracing::error!(
+                        ?err,
+                        ?flags,
+                        "failed to change the mount propagation type of the root"
+                    );
+
+                    err
+                })?;
+
+            mounter.make_parent_mount_private(rootfs)?;
+        }
 
         tracing::debug!("mount root fs {:?}", rootfs);
         self.syscall
@@ -74,6 +82,23 @@ impl RootFS {
                 tracing::error!(?rootfs, ?err, "failed to bind mount rootfs");
                 err
             })?;
+
+        // The host's mounts may be shared, so keep the container's mounts from
+        // propagating to them.
+        if !has_mount_ns {
+            self.syscall
+                .mount(
+                    None,
+                    rootfs,
+                    None,
+                    MsFlags::MS_SLAVE | MsFlags::MS_REC,
+                    None,
+                )
+                .map_err(|err| {
+                    tracing::error!(?rootfs, ?err, "failed to make rootfs a slave mount");
+                    err
+                })?;
+        }
 
         let global_options = MountOptions {
             root: rootfs,
@@ -178,11 +203,13 @@ fn prepare_root_propagation(rootfs_propagation: Option<&str>) -> Result<MsFlags>
 #[cfg(test)]
 mod tests {
 
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use anyhow::Result;
     use nix::mount::MsFlags;
-    use oci_spec::runtime::{LinuxBuilder, MountBuilder, SpecBuilder};
+    use oci_spec::runtime::{
+        LinuxBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder, SpecBuilder,
+    };
 
     use crate::rootfs::RootFS;
     use crate::syscall::test::{MountArgs, TestHelperSyscall};
@@ -210,6 +237,47 @@ mod tests {
 
             RootFS::new().prepare_rootfs(&spec, root.path(), false, false)?;
             assert_eq!(ptmx.is_file(), preserve, "{typ} on {dest}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mount_to_rootfs_changes_root_propagation_only_with_mount_namespace() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bind = MountArgs {
+            source: Some(root.path().to_path_buf()),
+            target: root.path().to_path_buf(),
+            fstype: None,
+            flags: MsFlags::MS_BIND | MsFlags::MS_REC,
+            data: None,
+        };
+        let slave = |target: &Path| MountArgs {
+            source: None,
+            target: target.to_path_buf(),
+            fstype: None,
+            flags: MsFlags::MS_SLAVE | MsFlags::MS_REC,
+            data: None,
+        };
+        let mount_ns = LinuxNamespaceBuilder::default()
+            .typ(LinuxNamespaceType::Mount)
+            .build()?;
+
+        for (namespaces, want) in [
+            (vec![mount_ns], vec![slave(Path::new("/")), bind.clone()]),
+            (vec![], vec![bind.clone(), slave(root.path())]),
+        ] {
+            let linux = LinuxBuilder::default().namespaces(namespaces).build()?;
+            let spec = SpecBuilder::default().mounts(vec![]).build()?;
+
+            let rootfs = RootFS::new_with_syscall(Box::<TestHelperSyscall>::default());
+            rootfs.mount_to_rootfs(&linux, &spec, root.path(), false)?;
+
+            let helper = rootfs
+                .syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .expect("RootFS should contain TestHelperSyscall");
+            assert_eq!(helper.get_mount_args(), want);
         }
         Ok(())
     }
