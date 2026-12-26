@@ -1290,6 +1290,24 @@ pub fn validate_masked_paths(spec: &Spec) {
     }
 }
 
+// The masked paths are symlinks, and the last argument of the process is the
+// file they point to, which must be masked too.
+pub fn validate_masked_paths_symlink(spec: &Spec) {
+    validate_masked_paths(spec);
+
+    let args = spec.process().as_ref().unwrap().args().as_ref().unwrap();
+    let target = Path::new(args.last().unwrap());
+    match test_read_access(target) {
+        Ok(true) => eprintln!(
+            "in masked paths, expected {target:?}, the target of a masked symlink, to be masked, but was found readable",
+        ),
+        Ok(false) => { /* This is expected */ }
+        Err(e) => {
+            eprintln!("in masked paths, error in testing read access for path {target:?} : {e:?}")
+        }
+    }
+}
+
 pub fn validate_rootfs_propagation(spec: &Spec) {
     let linux = spec.linux().as_ref().unwrap();
     let propagation = linux.rootfs_propagation().as_ref().unwrap();
