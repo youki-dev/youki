@@ -834,58 +834,67 @@ fn do_pivot_root(
 // We already have checked during validation if the specified supplemental groups fall into
 // the range that are specified in the gid mapping and bail out early if they do not.
 //
-// Privileged user starting a normal container: Just add the supplementary groups.
+// Privileged user starting a normal container: The list from the spec is set as is,
+// and an empty list drops the caller's supplementary groups.
 //
 fn set_supplementary_gids(
     user: &User,
     user_ns_config: &Option<UserNamespaceConfig>,
     syscall: &dyn Syscall,
 ) -> Result<()> {
-    if let Some(additional_gids) = user.additional_gids() {
-        if additional_gids.is_empty() {
-            return Ok(());
-        }
-
-        let mut setgroups = String::new();
-        ProcfsHandle::new()?
-            .open(ProcfsBase::ProcSelf, "setgroups", OpenFlags::O_RDONLY)?
-            .read_to_string(&mut setgroups)
-            .map_err(|err| {
+    let mut setgroups = String::new();
+    match ProcfsHandle::new()?.open(ProcfsBase::ProcSelf, "setgroups", OpenFlags::O_RDONLY) {
+        Ok(mut handle) => {
+            handle.read_to_string(&mut setgroups).map_err(|err| {
                 tracing::error!(?err, "failed to read setgroups");
                 InitProcessError::Io(err)
             })?;
-
-        if setgroups.trim() == "deny" {
-            tracing::error!("cannot set supplementary gids, setgroup is disabled");
-            return Err(InitProcessError::SetGroupDisabled);
         }
-
-        let gids: Vec<Gid> = additional_gids
-            .iter()
-            .map(|gid| Gid::from_raw(*gid))
-            .collect();
-
-        match user_ns_config {
-            Some(r) if r.privileged => {
-                syscall.set_groups(&gids).map_err(|err| {
-                    tracing::error!(?err, ?gids, "failed to set privileged supplementary gids");
-                    InitProcessError::SyscallOther(err)
-                })?;
-            }
-            None => {
-                syscall.set_groups(&gids).map_err(|err| {
-                    tracing::error!(?err, ?gids, "failed to set unprivileged supplementary gids");
-                    InitProcessError::SyscallOther(err)
-                })?;
-            }
-            // this should have been detected during validation
-            _ => unreachable!(
-                "unprivileged users cannot set supplementary gids in containers with new user namespace"
-            ),
-        }
+        // A missing file means setgroups is allowed, as in runc.
+        Err(err) if err.kind() == pathrs::error::ErrorKind::OsError(Some(libc::ENOENT)) => {}
+        Err(err) => return Err(err.into()),
     }
 
-    Ok(())
+    set_supplementary_gids_with_setgroups(user, &setgroups, user_ns_config, syscall)
+}
+
+fn set_supplementary_gids_with_setgroups(
+    user: &User,
+    setgroups: &str,
+    user_ns_config: &Option<UserNamespaceConfig>,
+    syscall: &dyn Syscall,
+) -> Result<()> {
+    let gids: Vec<Gid> = user
+        .additional_gids()
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|gid| Gid::from_raw(*gid))
+        .collect();
+
+    if setgroups.trim() == "deny" {
+        if gids.is_empty() {
+            return Ok(());
+        }
+        tracing::error!("cannot set supplementary gids, setgroup is disabled");
+        return Err(InitProcessError::SetGroupDisabled);
+    }
+
+    match user_ns_config {
+        Some(r) if !r.privileged => {
+            if gids.is_empty() {
+                return Ok(());
+            }
+            // this should have been detected during validation
+            unreachable!(
+                "unprivileged users cannot set supplementary gids in containers with new user namespace"
+            )
+        }
+        _ => syscall.set_groups(&gids).map_err(|err| {
+            tracing::error!(?err, ?gids, "failed to set supplementary gids");
+            InitProcessError::SyscallOther(err)
+        }),
+    }
 }
 
 /// set_io_priority set io priority
@@ -1217,71 +1226,75 @@ mod tests {
 
     #[test]
     fn test_set_supplementary_gids() -> Result<()> {
-        // gids additional gids is empty case
-        let user = UserBuilder::default().build().unwrap();
-        assert!(set_supplementary_gids(&user, &None, create_syscall().as_ref()).is_ok());
-
+        let privileged_ns = UserNamespaceConfig {
+            privileged: true,
+            ..Default::default()
+        };
         let tests = vec![
+            (None, "allow\n", None, true, vec![vec![]]),
+            (Some(vec![]), "allow\n", None, true, vec![vec![]]),
+            // An empty setgroups string stands in for a missing file.
+            (None, "", None, true, vec![vec![]]),
+            (None, "deny\n", None, true, vec![]),
+            (Some(vec![33, 34]), "deny\n", None, false, vec![]),
             (
-                UserBuilder::default()
-                    .additional_gids(vec![33, 34])
-                    .build()?,
-                None::<UserNamespaceConfig>,
-                vec![Gid::from_raw(33), Gid::from_raw(34)],
-            ),
-            // unreachable case
-            (
-                UserBuilder::default().build()?,
+                None,
+                "allow\n",
                 Some(UserNamespaceConfig::default()),
+                true,
                 vec![],
             ),
             (
-                UserBuilder::default()
-                    .additional_gids(vec![37, 38])
-                    .build()?,
-                Some(UserNamespaceConfig {
-                    privileged: true,
-                    gid_mappings: None,
-                    newgidmap: None,
-                    newuidmap: None,
-                    uid_mappings: None,
-                    user_namespace: None,
-                    ..Default::default()
-                }),
-                vec![Gid::from_raw(37), Gid::from_raw(38)],
+                Some(vec![33, 34]),
+                "allow\n",
+                None,
+                true,
+                vec![vec![Gid::from_raw(33), Gid::from_raw(34)]],
             ),
             (
-                UserBuilder::default()
-                    .additional_gids(vec![33, 34, 34])
-                    .build()?,
-                None::<UserNamespaceConfig>,
-                vec![Gid::from_raw(33), Gid::from_raw(34), Gid::from_raw(34)],
+                Some(vec![37, 38]),
+                "allow\n",
+                Some(privileged_ns),
+                true,
+                vec![vec![Gid::from_raw(37), Gid::from_raw(38)]],
+            ),
+            (
+                Some(vec![33, 34, 34]),
+                "allow\n",
+                None,
+                true,
+                vec![vec![
+                    Gid::from_raw(33),
+                    Gid::from_raw(34),
+                    Gid::from_raw(34),
+                ]],
             ),
         ];
-        for (user, ns_config, want) in tests.into_iter() {
-            let syscall = create_syscall();
-            let result = set_supplementary_gids(&user, &ns_config, syscall.as_ref());
-            match fs::read_to_string("/proc/self/setgroups")?.trim() {
-                "deny" => {
-                    assert!(result.is_err());
-                }
-                "allow" => {
-                    assert!(result.is_ok());
-                    let got = syscall
-                        .as_any()
-                        .downcast_ref::<TestHelperSyscall>()
-                        .unwrap()
-                        .get_groups_args();
-                    // set set_supplementary_gids uses hashset internally
-                    // so we cannot be sure of the order, hence compare the
-                    // length and includes
-                    assert_eq!(want.len(), got.len());
-                    for gid in &want {
-                        assert!(got.contains(gid));
-                    }
-                }
-                _ => unreachable!("setgroups value unknown"),
+
+        for (additional_gids, setgroups, ns_config, expect_ok, want_calls) in tests {
+            let mut builder = UserBuilder::default();
+            if let Some(gids) = additional_gids {
+                builder = builder.additional_gids(gids);
             }
+            let user = builder.build()?;
+            let syscall = create_syscall();
+            let result = set_supplementary_gids_with_setgroups(
+                &user,
+                setgroups,
+                &ns_config,
+                syscall.as_ref(),
+            );
+            if expect_ok {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(InitProcessError::SetGroupDisabled)));
+            }
+            let got_calls = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap()
+                .get_groups_calls();
+            assert_eq!(want_calls, got_calls);
         }
         Ok(())
     }

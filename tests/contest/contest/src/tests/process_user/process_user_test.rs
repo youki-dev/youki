@@ -21,14 +21,16 @@ fn generate_unique_random_vec() -> Vec<u32> {
     ret
 }
 
-fn create_spec(gids: Vec<u32>) -> Result<Spec> {
+fn create_spec(gids: Option<Vec<u32>>) -> Result<Spec> {
     let umask = 0o002;
-    let user = UserBuilder::default()
+    let mut user = UserBuilder::default()
         .uid(10u32)
         .gid(10u32)
-        .additional_gids(gids)
-        .umask(umask as u32)
-        .build()?;
+        .umask(umask as u32);
+    if let Some(gids) = gids {
+        user = user.additional_gids(gids);
+    }
+    let user = user.build()?;
 
     let spec = SpecBuilder::default()
         .process(
@@ -45,7 +47,7 @@ fn create_spec(gids: Vec<u32>) -> Result<Spec> {
 
 fn process_user_test_unique_gids() -> TestResult {
     let gids = generate_unique_random_vec();
-    let spec = test_result!(create_spec(gids));
+    let spec = test_result!(create_spec(Some(gids)));
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
@@ -53,7 +55,17 @@ fn process_user_test_duplicate_gids() -> TestResult {
     let mut gids = generate_unique_random_vec();
     let duplicate = gids[0];
     gids.push(duplicate);
-    let spec = test_result!(create_spec(gids));
+    let spec = test_result!(create_spec(Some(gids)));
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
+fn process_user_empty_gids_test() -> TestResult {
+    let spec = test_result!(create_spec(Some(vec![])));
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
+fn process_user_no_gids_test() -> TestResult {
+    let spec = test_result!(create_spec(None));
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
@@ -68,7 +80,20 @@ pub fn get_process_user_test() -> TestGroup {
         "process_user_duplicate_gids_test",
         Box::new(process_user_test_duplicate_gids),
     );
-    process_user_test_group.add(vec![Box::new(test1), Box::new(test2)]);
+    let test3 = Test::new(
+        "process_user_empty_gids_test",
+        Box::new(process_user_empty_gids_test),
+    );
+    let test4 = Test::new(
+        "process_user_no_gids_test",
+        Box::new(process_user_no_gids_test),
+    );
+    process_user_test_group.add(vec![
+        Box::new(test1),
+        Box::new(test2),
+        Box::new(test3),
+        Box::new(test4),
+    ]);
 
     process_user_test_group
 }
