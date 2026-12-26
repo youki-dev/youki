@@ -101,6 +101,34 @@ fn process_cwd_user_only_test() -> TestResult {
     })
 }
 
+// The runtime must not pass its own ignored SIGPIPE on to the container process.
+// This uses a shell, because the Rust runtime of runtimetest ignores SIGPIPE too.
+fn process_sigpipe_test() -> TestResult {
+    // SIGPIPE is signal 13, so it is the lowest bit of the 4th hex digit from the right.
+    let script = r#"
+while read -r key value; do
+    [ "$key" = "SigIgn:" ] || continue
+    case "$value" in
+    *[13579bdf]???) echo "SIGPIPE is ignored, SigIgn: $value" >&2 ;;
+    esac
+done </proc/self/status
+"#;
+    let process = test_result!(
+        ProcessBuilder::default()
+            .args(vec!["sh".to_string(), "-c".to_string(), script.to_string()])
+            .build()
+            .context("failed to build process")
+    );
+    let spec = test_result!(
+        SpecBuilder::default()
+            .process(process)
+            .build()
+            .context("failed to build spec")
+    );
+
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
 pub fn get_process_test() -> TestGroup {
     let mut process_test_group = TestGroup::new("process");
 
@@ -109,7 +137,12 @@ pub fn get_process_test() -> TestGroup {
         "process_cwd_user_only_test",
         Box::new(process_cwd_user_only_test),
     );
-    process_test_group.add(vec![Box::new(test), Box::new(cwd_user_only_test)]);
+    let sigpipe_test = Test::new("process_sigpipe_test", Box::new(process_sigpipe_test));
+    process_test_group.add(vec![
+        Box::new(test),
+        Box::new(cwd_user_only_test),
+        Box::new(sigpipe_test),
+    ]);
 
     process_test_group
 }

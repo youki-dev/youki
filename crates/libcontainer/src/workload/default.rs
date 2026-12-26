@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use caps::{CapSet, Capability};
 use nix::errno::Errno;
 use nix::fcntl::{AT_FDCWD, AtFlags};
+use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::unistd::{self, AccessFlags, Gid};
 use oci_spec::runtime::Spec;
 
@@ -35,6 +36,15 @@ impl Executor for DefaultExecutor {
             .iter()
             .map(|s| CString::new(s.as_bytes()).unwrap_or_default())
             .collect();
+
+        // The Rust runtime ignores SIGPIPE, and an ignored signal stays ignored
+        // across execve(2). Restore the default action, as
+        // std::process::Command does, so that the payload does not inherit it.
+        // SAFETY: SIG_DFL does not install a handler function.
+        if let Err(err) = unsafe { signal(Signal::SIGPIPE, SigHandler::SigDfl) } {
+            tracing::warn!(?err, "failed to restore the default action of SIGPIPE");
+        }
+
         unistd::execvp(&cstring_path, &a).map_err(|err| {
             tracing::error!(?err, filename = ?cstring_path, args = ?a, "failed to execvp");
             ExecutorError::Execution(
