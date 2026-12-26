@@ -29,9 +29,21 @@ impl Container {
     /// ```
     pub fn kill<S: Into<Signal>>(&mut self, signal: S, all: bool) -> Result<(), LibcontainerError> {
         self.refresh_status()?;
+        let signal = signal.into().into_raw();
+        // Without a PID namespace of its own, killing the init process does
+        // not take the other processes of the container with it, so SIGKILL
+        // goes to every process in the cgroup, as runc does.
+        let shared_pid_ns_kill =
+            !all && signal == signal::Signal::SIGKILL && self.spec()?.shared_pid_ns;
         match self.can_kill() {
+            true if shared_pid_ns_kill => {
+                self.kill_shared_pid_ns(signal)?;
+            }
             true => {
                 self.do_kill(signal, all)?;
+            }
+            false if shared_pid_ns_kill && self.status() == ContainerStatus::Stopped => {
+                self.kill_shared_pid_ns(signal)?;
             }
             false if all && self.status() == ContainerStatus::Stopped => {
                 self.do_kill(signal, all)?;
@@ -51,9 +63,35 @@ impl Container {
         all: bool,
     ) -> Result<(), LibcontainerError> {
         if all {
-            self.kill_all_processes(signal)
+            self.kill_all_processes(signal).map(|_| ())
         } else {
             self.kill_one_process(signal)
+        }
+    }
+
+    fn kill_shared_pid_ns(&self, signal: signal::Signal) -> Result<(), LibcontainerError> {
+        let fallback = self.spec()?.cgroup_permission_fallback;
+        // a stopped container's pid may already belong to another process
+        let init = match self.status() {
+            ContainerStatus::Stopped => None,
+            _ => self.pid(),
+        };
+        match self.kill_all_processes(signal) {
+            // creation may have left the container in its parent cgroup, so
+            // its own cgroup may be missing or not hold init
+            Ok(pids) if fallback && init.is_some_and(|init| !pids.contains(&init)) => {
+                tracing::warn!(id = ?self.id(), "init process is not in the container cgroup; killing it directly");
+                self.kill_one_process(signal)
+            }
+            Ok(_) => Ok(()),
+            Err(err) if fallback => {
+                tracing::warn!(id = ?self.id(), ?err, "failed to kill all processes, possibly due to lack of cgroup");
+                if init.is_none() {
+                    return Err(LibcontainerError::IncorrectStatus(self.status()));
+                }
+                self.kill_one_process(signal)
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -97,7 +135,10 @@ impl Container {
         Ok(())
     }
 
-    fn kill_all_processes<S: Into<Signal>>(&self, signal: S) -> Result<(), LibcontainerError> {
+    fn kill_all_processes<S: Into<Signal>>(
+        &self,
+        signal: S,
+    ) -> Result<Vec<nix::unistd::Pid>, LibcontainerError> {
         let signal = signal.into().into_raw();
         let cmanager =
             libcgroups::common::create_cgroup_manager(libcgroups::common::CgroupConfig {
@@ -136,6 +177,6 @@ impl Container {
             );
         }
 
-        Ok(())
+        Ok(pids)
     }
 }
