@@ -1,11 +1,16 @@
 use std::collections::HashMap;
-use std::io::{ErrorKind, Write};
-use std::os::unix::prelude::CommandExt;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::{process, thread, time};
+use std::{thread, time};
 
+use nix::fcntl::{OFlag, open};
 use nix::sys::signal;
-use nix::unistd::Pid;
+use nix::sys::stat::Mode;
+use nix::unistd::{Pid, pipe2};
 use oci_spec::runtime::{Hook, State as OciState};
 
 use crate::container::{State, StateConversionError};
@@ -33,6 +38,240 @@ pub enum HookError {
 
 type Result<T> = std::result::Result<T, HookError>;
 
+fn candidate_hook_executables(path: &Path, envs: &HashMap<String, String>) -> Result<Vec<CString>> {
+    if path.as_os_str().as_bytes().contains(&b'/') {
+        return Ok(vec![to_cstring(path.as_os_str().as_bytes())?]);
+    }
+    let search_path = envs
+        .get("PATH")
+        .map(String::as_str)
+        .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut candidates = Vec::new();
+    for dir in search_path.split(':') {
+        let candidate = if dir.is_empty() {
+            // POSIX execvp treats an empty PATH component as the current directory.
+            path.to_path_buf()
+        } else {
+            Path::new(dir).join(path)
+        };
+        candidates.push(to_cstring(candidate.as_os_str().as_bytes())?);
+    }
+    Ok(candidates)
+}
+
+fn waitpid_retry(pid: libc::pid_t, status: &mut libc::c_int, options: libc::c_int) -> libc::pid_t {
+    loop {
+        let waited = unsafe { libc::waitpid(pid, status, options) };
+        if waited < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return waited;
+    }
+}
+
+fn to_cstring(bytes: &[u8]) -> Result<CString> {
+    CString::new(bytes).map_err(|_| {
+        HookError::CommandExecute(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "interior nul byte in hook argument or environment",
+        ))
+    })
+}
+
+fn spawn_hook_without_env_lock(
+    hook: &Hook,
+    cwd: Option<&Path>,
+    envs: &HashMap<String, String>,
+) -> Result<(Pid, File)> {
+    let candidate_cstrs = candidate_hook_executables(hook.path(), envs)?;
+    let candidate_ptrs: Vec<*const libc::c_char> =
+        candidate_cstrs.iter().map(|s| s.as_ptr()).collect();
+
+    let mut argv_cstrs = Vec::new();
+    if let Some((arg0, args)) = hook.args().as_ref().and_then(|a| a.split_first()) {
+        tracing::debug!("run_hooks arg0: {:?}, args: {:?}", arg0, args);
+        argv_cstrs.push(to_cstring(arg0.as_bytes())?);
+        for arg in args {
+            argv_cstrs.push(to_cstring(arg.as_bytes())?);
+        }
+    } else {
+        argv_cstrs.push(to_cstring(hook.path().as_os_str().as_bytes())?);
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv_cstrs.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    let mut env_cstrs = Vec::with_capacity(envs.len());
+    for (k, v) in envs {
+        env_cstrs.push(to_cstring(format!("{k}={v}").as_bytes())?);
+    }
+    let mut envp_ptrs: Vec<*const libc::c_char> = env_cstrs.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    let cwd_cstr = match cwd {
+        Some(dir) => Some(to_cstring(dir.as_os_str().as_bytes())?),
+        None => None,
+    };
+
+    let (stdin_r, stdin_w) =
+        pipe2(OFlag::O_CLOEXEC).map_err(|e| HookError::CommandExecute(e.into()))?;
+    let (err_r, err_w) =
+        pipe2(OFlag::O_CLOEXEC).map_err(|e| HookError::CommandExecute(e.into()))?;
+    let devnull: OwnedFd = open(
+        "/dev/null",
+        OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| HookError::CommandExecute(e.into()))?;
+
+    // All allocations and CStrings are prepared above; the forked child only
+    // invokes async-signal-safe syscalls and never touches std::env's lock.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(HookError::CommandExecute(std::io::Error::last_os_error()));
+    }
+
+    if pid == 0 {
+        let stdin_r_fd = stdin_r.as_raw_fd();
+        let err_w_fd = err_w.as_raw_fd();
+        let devnull_fd = devnull.as_raw_fd();
+        std::mem::forget(stdin_r);
+        std::mem::forget(stdin_w);
+        std::mem::forget(err_r);
+        std::mem::forget(err_w);
+        std::mem::forget(devnull);
+
+        unsafe {
+            let write_err_and_exit = |err: i32| -> ! {
+                let _ = libc::write(
+                    err_w_fd,
+                    err.to_ne_bytes().as_ptr().cast(),
+                    std::mem::size_of::<i32>(),
+                );
+                libc::_exit(127);
+            };
+            if libc::dup2(stdin_r_fd, libc::STDIN_FILENO) < 0 {
+                write_err_and_exit(*libc::__errno_location());
+            }
+            // If stdin_r_fd was already fd 0, dup2(0, 0) preserves O_CLOEXEC.
+            if stdin_r_fd == libc::STDIN_FILENO
+                && libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, 0) < 0
+            {
+                write_err_and_exit(*libc::__errno_location());
+            }
+            if libc::dup2(devnull_fd, libc::STDOUT_FILENO) < 0 {
+                write_err_and_exit(*libc::__errno_location());
+            }
+            if devnull_fd == libc::STDOUT_FILENO
+                && libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0) < 0
+            {
+                write_err_and_exit(*libc::__errno_location());
+            }
+            if let Some(ref dir) = cwd_cstr {
+                if libc::chdir(dir.as_ptr()) != 0 {
+                    write_err_and_exit(*libc::__errno_location());
+                }
+            }
+            // Restore SIGPIPE to SIG_DFL to match std::process::Command::spawn.
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGPIPE, &sa, std::ptr::null_mut());
+
+            let mut seen_eacces = false;
+            let mut last_err = libc::ENOENT;
+            for &exe_ptr in &candidate_ptrs {
+                libc::execve(exe_ptr, argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                let err = *libc::__errno_location();
+                last_err = err;
+                match err {
+                    libc::EACCES => seen_eacces = true,
+                    libc::ENOENT | libc::ENOTDIR | libc::ESTALE | libc::EPERM => {}
+                    _ => write_err_and_exit(err),
+                }
+            }
+            write_err_and_exit(if seen_eacces { libc::EACCES } else { last_err });
+        }
+    }
+
+    drop(stdin_r);
+    drop(err_w);
+    drop(devnull);
+
+    let mut err_buf = [0u8; std::mem::size_of::<i32>()];
+    let mut err_file = unsafe { File::from_raw_fd(err_r.as_raw_fd()) };
+    std::mem::forget(err_r);
+    let mut read_total = 0;
+    while read_total < err_buf.len() {
+        match err_file.read(&mut err_buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(HookError::CommandExecute(e)),
+        }
+    }
+    if read_total == err_buf.len() {
+        let mut status = 0;
+        waitpid_retry(pid, &mut status, 0);
+        let errno = i32::from_ne_bytes(err_buf);
+        return Err(HookError::CommandExecute(
+            std::io::Error::from_raw_os_error(errno),
+        ));
+    }
+
+    let stdin_file = unsafe { File::from_raw_fd(stdin_w.as_raw_fd()) };
+    std::mem::forget(stdin_w);
+    Ok((Pid::from_raw(pid), stdin_file))
+}
+
+fn wait_for_hook(pid: Pid, timeout_sec: Option<i64>) -> Result<()> {
+    let mut status = 0;
+    if let Some(secs) = timeout_sec {
+        let deadline = time::Instant::now() + time::Duration::from_secs(secs.max(0) as u64);
+        loop {
+            let waited = unsafe { libc::waitpid(pid.as_raw(), &mut status, libc::WNOHANG) };
+            if waited == pid.as_raw() {
+                break;
+            }
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(HookError::CommandExecute(err));
+            }
+            if time::Instant::now() >= deadline {
+                let _ = signal::kill(pid, signal::Signal::SIGKILL);
+                waitpid_retry(pid.as_raw(), &mut status, 0);
+                return Err(HookError::Timeout);
+            }
+            thread::sleep(time::Duration::from_millis(1));
+        }
+    } else {
+        loop {
+            let waited = unsafe { libc::waitpid(pid.as_raw(), &mut status, 0) };
+            if waited == pid.as_raw() {
+                break;
+            }
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(HookError::CommandExecute(err));
+            }
+        }
+    }
+
+    if libc::WIFEXITED(status) {
+        match libc::WEXITSTATUS(status) {
+            0 => Ok(()),
+            code => Err(HookError::NonZeroExitCode(code)),
+        }
+    } else {
+        Err(HookError::Killed)
+    }
+}
+
 pub fn run_hooks(
     hooks: Option<&Vec<Hook>>,
     state: Option<&State>,
@@ -57,25 +296,6 @@ pub fn run_hooks(
 
     if let Some(hooks) = hooks {
         for hook in hooks {
-            let mut hook_command = process::Command::new(hook.path());
-
-            if let Some(cwd) = cwd {
-                hook_command.current_dir(cwd);
-            }
-
-            // Based on OCI spec, the first argument of the args vector is the
-            // arg0, which can be different from the path.  For example, path
-            // may be "/usr/bin/true" and arg0 is set to "true". However, rust
-            // command differentiates arg0 from args, where rust command arg
-            // doesn't include arg0. So we have to make the split arg0 from the
-            // rest of args.
-            if let Some((arg0, args)) = hook.args().as_ref().and_then(|a| a.split_first()) {
-                tracing::debug!("run_hooks arg0: {:?}, args: {:?}", arg0, args);
-                hook_command.arg0(arg0).args(args)
-            } else {
-                hook_command.arg0(hook.path().display().to_string())
-            };
-
             let envs: HashMap<String, String> = if let Some(env) = hook.env() {
                 utils::parse_env(env)
             } else if let Some(default) = default_env {
@@ -85,78 +305,23 @@ pub fn run_hooks(
             };
             tracing::debug!("run_hooks envs: {:?}", envs);
 
-            let mut hook_process = hook_command
-                .env_clear()
-                .envs(envs)
-                .stdin(process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(process::Stdio::inherit())
-                .spawn()
-                .map_err(HookError::CommandExecute)?;
-            let hook_process_pid = Pid::from_raw(hook_process.id() as i32);
+            let (hook_process_pid, mut stdin) = spawn_hook_without_env_lock(hook, cwd, &envs)?;
+
             // Based on the OCI spec, we need to pipe the container state into
             // the hook command through stdin.
-            if let Some(stdin) = &mut hook_process.stdin {
-                // We want to ignore BrokenPipe here. A BrokenPipe indicates
-                // either the hook is crashed/errored or it ran successfully.
-                // Either way, this is an indication that the hook command
-                // finished execution.  If the hook command was successful,
-                // which we will check later in this function, we should not
-                // fail this step here. We still want to check for all the other
-                // error, in the case that the hook command is waiting for us to
-                // write to stdin.
-                let encoded_state =
-                    serde_json::to_string(&oci_state).map_err(HookError::EncodeContainerState)?;
-                if let Err(e) = stdin.write_all(encoded_state.as_bytes()) {
-                    if e.kind() != ErrorKind::BrokenPipe {
-                        // Not a broken pipe. The hook command may be waiting
-                        // for us.
-                        let _ = signal::kill(hook_process_pid, signal::Signal::SIGKILL);
-                        return Err(HookError::WriteContainerState(e));
-                    }
+            let encoded_state =
+                serde_json::to_string(&oci_state).map_err(HookError::EncodeContainerState)?;
+            if let Err(e) = stdin.write_all(encoded_state.as_bytes()) {
+                if e.kind() != ErrorKind::BrokenPipe {
+                    let _ = signal::kill(hook_process_pid, signal::Signal::SIGKILL);
+                    let mut status = 0;
+                    waitpid_retry(hook_process_pid.as_raw(), &mut status, 0);
+                    return Err(HookError::WriteContainerState(e));
                 }
             }
+            drop(stdin);
 
-            let res = if let Some(timeout_sec) = hook.timeout() {
-                // Rust does not make it easy to handle executing a command and
-                // timeout. Here we decided to wait for the command in a
-                // different thread, so the main thread is not blocked. We use a
-                // channel shared between main thread and the wait thread, since
-                // the channel has timeout functions out of the box. Rust won't
-                // let us copy the Command structure, so we can't share it
-                // between the wait thread and main thread. Therefore, we will
-                // use pid to identify the process and send a kill signal. This
-                // is what the Command.kill() does under the hood anyway. When
-                // timeout, we have to kill the process and clean up properly.
-                let (s, r) = std::sync::mpsc::channel();
-                thread::spawn(move || {
-                    let res = hook_process.wait();
-                    let _ = s.send(res);
-                });
-                match r.recv_timeout(time::Duration::from_secs(timeout_sec as u64)) {
-                    Ok(res) => res,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        // Kill the process. There is no need to further clean
-                        // up because we will be error out.
-                        let _ = signal::kill(hook_process_pid, signal::Signal::SIGKILL);
-                        return Err(HookError::Timeout);
-                    }
-                    Err(_) => {
-                        unreachable!();
-                    }
-                }
-            } else {
-                hook_process.wait()
-            };
-
-            match res {
-                Ok(exit_status) => match exit_status.code() {
-                    Some(0) => Ok(()),
-                    Some(exit_code) => Err(HookError::NonZeroExitCode(exit_code)),
-                    None => Err(HookError::Killed),
-                },
-                Err(e) => Err(HookError::CommandExecute(e)),
-            }?;
+            wait_for_hook(hook_process_pid, hook.timeout())?;
         }
     }
 
@@ -412,6 +577,212 @@ mod test {
             .context("Failed: hook without env and without default_env should have empty env")?;
         }
 
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    #[allow(clippy::disallowed_methods)]
+    fn test_run_hooks_does_not_deadlock_after_fork() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        const HOST_ENV: &str = "YOUKI_TEST_HOOK_HOST_ENV";
+        unsafe { env::set_var(HOST_ENV, "host") };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    if i % 2 == 0 {
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::black_box(env::vars().count());
+                        }
+                    } else {
+                        let value = "x".repeat(1 << 16);
+                        while !stop.load(Ordering::Relaxed) {
+                            unsafe { env::set_var(HOST_ENV, &value) };
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let container: Container = Default::default();
+        let hook = HookBuilder::default()
+            .path("/bin/true")
+            .build()
+            .expect("build hook");
+        let hooks = Some(vec![hook]);
+
+        let mut hung = 0;
+        let mut failed = 0;
+        for _ in 0..20 {
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let ok =
+                    run_hooks(hooks.as_ref(), Some(&container.state), None, None, None).is_ok();
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+            }
+            assert!(pid > 0, "fork failed");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut status = 0;
+            loop {
+                if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+                    if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
+                        failed += 1;
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                        libc::waitpid(pid, &mut status, 0);
+                    }
+                    hung += 1;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        unsafe { env::remove_var(HOST_ENV) };
+        assert_eq!(failed, 0, "run_hooks failed in {failed}/20 forked children");
+        assert_eq!(
+            hung, 0,
+            "run_hooks deadlocked on std::env lock in {hung}/20 forked children"
+        );
+    }
+
+    #[test]
+    fn test_run_hooks_path_skips_non_executable_and_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir1 = tempfile::tempdir()?;
+        let dir2 = tempfile::tempdir()?;
+        let dir3 = tempfile::tempdir()?;
+
+        // Non-executable file in dir1 and directory in dir2 should not mask dir3.
+        let non_exec = dir1.path().join("myhook");
+        fs::write(&non_exec, "#!/bin/sh\nexit 42\n")?;
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))?;
+
+        let sub_dir = dir2.path().join("myhook");
+        fs::create_dir(&sub_dir)?;
+
+        let real_exec = dir3.path().join("myhook");
+        fs::write(&real_exec, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&real_exec, fs::Permissions::from_mode(0o755))?;
+
+        let path_val = format!(
+            "{}:{}:{}",
+            dir1.path().display(),
+            dir2.path().display(),
+            dir3.path().display()
+        );
+        let hook = HookBuilder::default()
+            .path("myhook")
+            .env(vec![format!("PATH={path_val}")])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        run_hooks(Some(&vec![hook]), Some(&state), None, None, None)
+            .context("expected later executable in PATH to run")?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_hooks_path_exhaustion_does_not_run_cwd_helper() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let trusted = tempfile::tempdir()?;
+        let workdir = tempfile::tempdir()?;
+
+        let cwd_helper = workdir.path().join("missing-helper");
+        fs::write(&cwd_helper, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&cwd_helper, fs::Permissions::from_mode(0o755))?;
+
+        let hook = HookBuilder::default()
+            .path("missing-helper")
+            .env(vec![format!("PATH={}", trusted.path().display())])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        let res = run_hooks(
+            Some(&vec![hook]),
+            Some(&state),
+            Some(workdir.path()),
+            None,
+            None,
+        );
+        assert!(
+            matches!(res, Err(HookError::CommandExecute(_))),
+            "expected CommandExecute error when PATH does not contain cwd, got {res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_hooks_empty_path_component_uses_cwd() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let trusted = tempfile::tempdir()?;
+        let workdir = tempfile::tempdir()?;
+
+        let cwd_helper = workdir.path().join("cwd-helper");
+        fs::write(&cwd_helper, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&cwd_helper, fs::Permissions::from_mode(0o755))?;
+
+        // Leading ':' means empty PATH component (cwd) is searched first.
+        let hook = HookBuilder::default()
+            .path("cwd-helper")
+            .env(vec![format!("PATH=:{}", trusted.path().display())])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        run_hooks(
+            Some(&vec![hook]),
+            Some(&state),
+            Some(workdir.path()),
+            None,
+            None,
+        )
+        .context("expected empty PATH component to resolve against hook cwd")?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_hooks_restores_sigpipe_default() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("check_sigpipe.sh");
+        // Verify SIGPIPE is not ignored (SigIgn bit for signal 13 is 0x1000).
+        fs::write(
+            &script,
+            "#!/bin/sh\nline=$(grep ^SigIgn: /proc/self/status)\nhex=${line#SigIgn:}\nhex=$(echo $hex)\n[ $((0x$hex & 0x1000)) -eq 0 ]\n",
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let hook = HookBuilder::default()
+            .path(&script)
+            .env(vec!["PATH=/usr/bin:/bin".to_string()])
+            .build()
+            .unwrap();
+        let state = Container::default().state;
+
+        run_hooks(Some(&vec![hook]), Some(&state), None, None, None)
+            .context("expected SIGPIPE to be restored to SIG_DFL for hook process")?;
         Ok(())
     }
 }
