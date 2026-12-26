@@ -41,7 +41,8 @@ impl Container {
                 return Err(LibcontainerError::IncorrectStatus(self.status()));
             }
         }
-        self.set_status(ContainerStatus::Stopped).save()?;
+        // The signal does not have to stop the container, so leave the status
+        // alone. It is refreshed from the init process when it is needed.
         Ok(())
     }
 
