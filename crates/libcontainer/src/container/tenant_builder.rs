@@ -14,7 +14,7 @@ use nix::unistd::{Pid, pipe2, read};
 use oci_spec::runtime::{
     Capabilities as SpecCapabilities, Capability as SpecCapability, LinuxBuilder,
     LinuxCapabilities, LinuxCapabilitiesBuilder, LinuxNamespace, LinuxNamespaceBuilder,
-    LinuxNamespaceType, Process, ProcessBuilder, Spec, UserBuilder,
+    LinuxNamespaceType, Process, Spec,
 };
 use procfs::process::Namespace;
 
@@ -295,9 +295,28 @@ impl TenantContainerBuilder {
             stdout: self.base.stdout,
             stderr: self.base.stderr,
             as_sibling: self.as_sibling,
-            cgroup_path,
-            sub_cgroup_path: self.sub_cgroup,
-            process_label: self.process_label,
+            // In cgroup v2, joining a TenantContainer into a nested container's cgroup may fail
+            // with EBUSY due to the "no internal processes constraint".
+            // If no explicit sub-cgroup is provided, infer the sub-cgroup from the init process
+            // of the landlord and use that.
+            // For a normal landlord container, this remains None.
+            // Ref: https://github.com/youki-dev/youki/issues/3342
+            cgroup_path: cgroup_path.clone(),
+            sub_cgroup_path: match self.sub_cgroup {
+                Some(s) if !s.is_empty() => Some(s),
+                _ => container
+                    .pid()
+                    .and_then(|pid| {
+                        libcgroups::common::infer_init_sub_cgroup(
+                            pid.as_raw() as u32,
+                            &cgroup_path,
+                            container.systemd(),
+                        )
+                    })
+                    .inspect(|s| {
+                        tracing::debug!("inferred sub-cgroup path from landlord container: {s}")
+                    }),
+            },
         };
 
         let (pid, foreground_pty_fd) = builder_impl.create()?;
@@ -395,59 +414,21 @@ impl TenantContainerBuilder {
         spec: &mut Spec,
         container: &Container,
     ) -> Result<(), LibcontainerError> {
-        let process = if let Some(process) = &self.process {
+        let mut process = if let Some(process) = &self.process {
             self.get_process(process)?
         } else {
-            // Use the spec's process env as the baseline for exec.
-            let spec_env = spec
-                .process()
-                .as_ref()
-                .and_then(|p| p.env().as_ref().cloned())
-                .unwrap_or_default();
-            let mut process_builder = ProcessBuilder::default()
-                .args(self.get_args()?)
-                .env(self.get_environment(spec_env));
-            if let Some(cwd) = self.get_working_dir()? {
-                process_builder = process_builder.cwd(cwd);
-            }
-
-            if let Some(process) = spec.process() {
-                if let Some(cpu_affinity) = process.exec_cpu_affinity() {
-                    process_builder = process_builder.exec_cpu_affinity(cpu_affinity.clone());
-                }
-            }
-
-            if let Some(no_new_priv) = self.get_no_new_privileges(spec) {
-                process_builder = process_builder.no_new_privileges(no_new_priv);
-            }
-
-            if let Some(ref apparmor) = self.apparmor {
-                process_builder = process_builder.apparmor_profile(apparmor)
-            }
-
-            let capabilities = get_capabilities(&self.capabilities, spec)?;
-            process_builder = process_builder.capabilities(capabilities);
-
-            let mut user_builder = UserBuilder::default();
-
-            if !self.additional_gids.is_empty() {
-                user_builder = user_builder.additional_gids(self.additional_gids.clone());
-            }
-
-            if let Some(uid) = self.user {
-                user_builder = user_builder.uid(uid);
-            }
-
-            if let Some(gid) = self.group {
-                user_builder = user_builder.gid(gid);
-            }
-
-            process_builder = process_builder.user(user_builder.build()?);
-
-            process_builder = process_builder.terminal(self.tty);
-
-            process_builder.build()?
+            self.get_exec_process(spec)?
         };
+
+        let label = exec_selinux_label(
+            self.process.is_some().then_some(&process),
+            self.process_label.as_deref(),
+            spec.process()
+                .as_ref()
+                .and_then(|p| p.selinux_label().as_deref()),
+        );
+        Validator::validate_selinux_label(label.as_deref())?;
+        process.set_selinux_label(label);
 
         let container_pid = container.pid().ok_or(LibcontainerError::Other(
             "could not retrieve container init pid".into(),
@@ -495,6 +476,49 @@ impl TenantContainerBuilder {
         let process_spec =
             serde_json::from_reader(reader).map_err(LibcontainerError::OtherSerialization)?;
         Ok(process_spec)
+    }
+
+    /// Builds the exec process from the container's process in the spec and
+    /// applies the options given to the builder on top of it, as runc does.
+    /// Settings such as the user, cwd, umask, rlimits, scheduler and I/O
+    /// priority are kept unless an option overrides them.
+    fn get_exec_process(&self, spec: &Spec) -> Result<Process, LibcontainerError> {
+        let mut process = spec.process().clone().ok_or(MissingSpecError::Process)?;
+
+        let spec_env = process.env().clone().unwrap_or_default();
+        process
+            .set_args(Some(self.get_args()?))
+            .set_env(Some(self.get_environment(spec_env)))
+            .set_terminal(Some(self.tty))
+            .set_capabilities(Some(get_capabilities(&self.capabilities, spec)?));
+
+        if let Some(cwd) = self.get_working_dir()? {
+            process.set_cwd(cwd);
+        }
+
+        if let Some(no_new_priv) = self.get_no_new_privileges(spec) {
+            process.set_no_new_privileges(Some(no_new_priv));
+        }
+
+        if let Some(apparmor) = &self.apparmor {
+            process.set_apparmor_profile(Some(apparmor.clone()));
+        }
+
+        let mut user = process.user().clone();
+        if let Some(uid) = self.user {
+            user.set_uid(uid);
+        }
+        if let Some(gid) = self.group {
+            user.set_gid(gid);
+        }
+        if !self.additional_gids.is_empty() {
+            let mut gids = user.additional_gids().clone().unwrap_or_default();
+            gids.extend_from_slice(&self.additional_gids);
+            user.set_additional_gids(Some(gids));
+        }
+        process.set_user(user);
+
+        Ok(process)
     }
 
     fn get_working_dir(&self) -> Result<Option<PathBuf>, LibcontainerError> {
@@ -613,10 +637,32 @@ impl TenantContainerBuilder {
     }
 }
 
+// With --process the label comes from the process file and --process-label is ignored, as in
+// runc; else --process-label. An empty or missing one falls back to the container's label.
+fn exec_selinux_label(
+    process_file: Option<&Process>,
+    process_label: Option<&str>,
+    container: Option<&str>,
+) -> Option<String> {
+    let requested = match process_file {
+        Some(process) => process.selinux_label().as_deref(),
+        None => process_label,
+    };
+    [requested, container]
+        .into_iter()
+        .flatten()
+        .find(|l| !l.is_empty())
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use caps::Capability as Cap;
-    use oci_spec::runtime::{Capabilities, Capability as SpecCap, SpecBuilder};
+    use oci_spec::runtime::{
+        Capabilities, Capability as SpecCap, IOPriorityClass, LinuxIOPriorityBuilder,
+        LinuxSchedulerPolicy, PosixRlimitBuilder, PosixRlimitType, ProcessBuilder,
+        SchedulerBuilder, SpecBuilder, UserBuilder,
+    };
 
     use super::*;
     use crate::capabilities::CapabilityExt;
@@ -821,6 +867,111 @@ mod tests {
         assert!(result.is_empty());
     }
 
+    // --- exec process tests ---
+
+    fn spec_with_process() -> Spec {
+        let process = ProcessBuilder::default()
+            .args(vec!["sleep".to_string(), "infinity".to_string()])
+            .env(vec!["PATH=/bin".to_string()])
+            .cwd("/work")
+            .user(
+                UserBuilder::default()
+                    .uid(1000u32)
+                    .gid(1000u32)
+                    .umask(0o077u32)
+                    .additional_gids(vec![10u32])
+                    .build()
+                    .unwrap(),
+            )
+            .rlimits(vec![
+                PosixRlimitBuilder::default()
+                    .typ(PosixRlimitType::RlimitNofile)
+                    .hard(1024u64)
+                    .soft(512u64)
+                    .build()
+                    .unwrap(),
+            ])
+            .scheduler(
+                SchedulerBuilder::default()
+                    .policy(LinuxSchedulerPolicy::SchedBatch)
+                    .build()
+                    .unwrap(),
+            )
+            .io_priority(
+                LinuxIOPriorityBuilder::default()
+                    .class(IOPriorityClass::IoprioClassBe)
+                    .priority(4)
+                    .build()
+                    .unwrap(),
+            )
+            .oom_score_adj(100)
+            .apparmor_profile("container-profile")
+            .build()
+            .unwrap();
+        SpecBuilder::default().process(process).build().unwrap()
+    }
+
+    fn exec_builder() -> TenantContainerBuilder {
+        builder_with_env(&[]).with_container_args(vec!["id".to_string()])
+    }
+
+    #[test]
+    fn exec_process_inherits_spec_process() -> Result<(), LibcontainerError> {
+        let spec = spec_with_process();
+        let spec_process = spec.process().as_ref().unwrap();
+        let process = exec_builder().get_exec_process(&spec)?;
+
+        assert_eq!(process.args(), &Some(vec!["id".to_string()]));
+        assert_eq!(process.env(), &Some(vec!["PATH=/bin".to_string()]));
+        assert_eq!(process.terminal(), Some(false));
+        assert_eq!(process.cwd(), &PathBuf::from("/work"));
+        assert_eq!(process.user(), spec_process.user());
+        assert_eq!(process.rlimits(), spec_process.rlimits());
+        assert_eq!(process.scheduler(), spec_process.scheduler());
+        assert_eq!(process.io_priority(), spec_process.io_priority());
+        assert_eq!(process.oom_score_adj(), Some(100));
+        assert_eq!(
+            process.apparmor_profile(),
+            &Some("container-profile".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exec_process_options_override_spec_process() -> Result<(), LibcontainerError> {
+        let spec = spec_with_process();
+        let process = exec_builder()
+            .with_cwd(Some("/tmp"))
+            .with_user(Some(0))
+            .with_group(Some(0))
+            .with_additional_gids(vec![20])
+            .with_tty(true)
+            .with_apparmor(Some("exec-profile".to_string()))
+            .get_exec_process(&spec)?;
+
+        assert_eq!(process.cwd(), &PathBuf::from("/tmp"));
+        assert_eq!(process.user().uid(), 0);
+        assert_eq!(process.user().gid(), 0);
+        assert_eq!(process.user().additional_gids(), &Some(vec![10, 20]));
+        assert_eq!(process.user().umask(), Some(0o077));
+        assert_eq!(process.terminal(), Some(true));
+        assert_eq!(
+            process.apparmor_profile(),
+            &Some("exec-profile".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exec_process_uid_only_keeps_spec_gid() -> Result<(), LibcontainerError> {
+        let spec = spec_with_process();
+        let process = exec_builder().with_user(Some(0)).get_exec_process(&spec)?;
+
+        assert_eq!(process.user().uid(), 0);
+        assert_eq!(process.user().gid(), 1000);
+        Ok(())
+    }
+
     // --- namespaces tests ---
     fn ns_entry(ns_type: &str, path: &str) -> (OsString, Namespace) {
         (
@@ -916,5 +1067,39 @@ mod tests {
         )?;
         assert_eq!(got, vec![want_ns(Ipc, "/proc/1/ns/ipc")]);
         Ok(())
+    }
+
+    #[test]
+    fn test_exec_selinux_label() {
+        let container = Some("container_t");
+        let file = |label: Option<&str>| {
+            let mut process = Process::default();
+            process.set_selinux_label(label.map(str::to_owned));
+            process
+        };
+        let (file_t, no_label, empty) = (file(Some("file_t")), file(None), file(Some("")));
+
+        // The process file wins over --process-label, as in runc.
+        assert_eq!(
+            exec_selinux_label(Some(&file_t), Some("cli_t"), container).as_deref(),
+            Some("file_t")
+        );
+        assert_eq!(
+            exec_selinux_label(Some(&no_label), Some("cli_t"), container).as_deref(),
+            container
+        );
+        assert_eq!(
+            exec_selinux_label(Some(&empty), None, container).as_deref(),
+            container
+        );
+        assert_eq!(
+            exec_selinux_label(None, Some("cli_t"), container).as_deref(),
+            Some("cli_t")
+        );
+        assert_eq!(
+            exec_selinux_label(None, Some(""), container).as_deref(),
+            container
+        );
+        assert_eq!(exec_selinux_label(None, None, None), None);
     }
 }

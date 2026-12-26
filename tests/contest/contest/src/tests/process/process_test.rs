@@ -1,7 +1,11 @@
 use std::fs;
+use std::os::unix::fs::{PermissionsExt, chown};
 
 use anyhow::{Context, Ok, Result, bail};
-use oci_spec::runtime::{ProcessBuilder, Spec, SpecBuilder};
+use oci_spec::runtime::{
+    LinuxBuilder, LinuxIdMappingBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, ProcessBuilder,
+    Spec, SpecBuilder, UserBuilder, get_default_namespaces,
+};
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
 use crate::utils::test_inside_container;
@@ -41,11 +45,71 @@ fn process_test() -> TestResult {
     })
 }
 
+const CWD_TEST_HOST_ID: u32 = 100_000;
+const CWD_TEST_USER: u32 = 42;
+
+fn create_cwd_user_only_spec() -> Result<Spec> {
+    let id_mapping = LinuxIdMappingBuilder::default()
+        .host_id(CWD_TEST_HOST_ID)
+        .container_id(0_u32)
+        .size(1000_u32)
+        .build()?;
+    let mut namespaces = get_default_namespaces();
+    namespaces.push(
+        LinuxNamespaceBuilder::default()
+            .typ(LinuxNamespaceType::User)
+            .build()?,
+    );
+
+    SpecBuilder::default()
+        .linux(
+            LinuxBuilder::default()
+                .namespaces(namespaces)
+                .uid_mappings(vec![id_mapping])
+                .gid_mappings(vec![id_mapping])
+                .build()?,
+        )
+        .process(
+            ProcessBuilder::default()
+                .args(vec!["runtimetest".to_string(), "process".to_string()])
+                .cwd("/private")
+                .user(
+                    UserBuilder::default()
+                        .uid(CWD_TEST_USER)
+                        .gid(CWD_TEST_USER)
+                        .build()?,
+                )
+                .build()?,
+        )
+        .build()
+        .context("failed to build spec")
+}
+
+// The cwd can be entered by the container user, but not by the root user of the
+// container: the group of the directory is not mapped into the user namespace,
+// so the capabilities of the root user do not apply to it.
+fn process_cwd_user_only_test() -> TestResult {
+    let spec = test_result!(create_cwd_user_only_spec());
+
+    test_inside_container(&spec, &CreateOptions::default(), &|rootfs| {
+        let cwd = rootfs.join("private");
+        fs::create_dir(&cwd)?;
+        fs::set_permissions(&cwd, fs::Permissions::from_mode(0o700))?;
+        chown(&cwd, Some(CWD_TEST_HOST_ID + CWD_TEST_USER), Some(0))?;
+
+        Ok(())
+    })
+}
+
 pub fn get_process_test() -> TestGroup {
     let mut process_test_group = TestGroup::new("process");
 
     let test = Test::new("process_test", Box::new(process_test));
-    process_test_group.add(vec![Box::new(test)]);
+    let cwd_user_only_test = Test::new(
+        "process_cwd_user_only_test",
+        Box::new(process_cwd_user_only_test),
+    );
+    process_test_group.add(vec![Box::new(test), Box::new(cwd_user_only_test)]);
 
     process_test_group
 }

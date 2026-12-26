@@ -32,15 +32,22 @@ if [ ! -f ${ROOT}/bundle.tar.gz ]; then
         cp "${DEFAULT_BUNDLE}" "${ROOT}/bundle.tar.gz"
     fi
 fi
-touch ${LOGFILE}
+# a root-owned log left by a sudo run would stop a rootless run, so start a new one
+rm -f "${LOGFILE}"
 
 if [ $# -gt 0 ]; then
-    { ${ROOT}/contest run --runtime "$RUNTIME" --runtimetest "${ROOT}/runtimetest" -t "$@" || echo "not ok - contest exited with status $?"; } 2>&1 | tee "$LOGFILE"
+    { ${ROOT}/contest run ${ROOTLESS:+--rootless} --runtime "$RUNTIME" --runtimetest "${ROOT}/runtimetest" -t "$@" || echo "not ok - contest exited with status $?"; } 2>&1 | tee "$LOGFILE"
 else
-    { ${ROOT}/contest run --runtime "$RUNTIME" --runtimetest "${ROOT}/runtimetest" || echo "not ok - contest exited with status $?"; } 2>&1 | tee "$LOGFILE"
+    { ${ROOT}/contest run ${ROOTLESS:+--rootless} --runtime "$RUNTIME" --runtimetest "${ROOT}/runtimetest" || echo "not ok - contest exited with status $?"; } 2>&1 | tee "$LOGFILE"
 fi
 
 if [ 0 -ne $(grep "not ok" $LOGFILE | wc -l ) ]; then
+    exit 1
+fi
+
+# In rootless mode most tests are skipped, so a run where nothing passed is a failure too
+if [ -n "${ROOTLESS:-}" ] && ! grep -q " : ok$" $LOGFILE; then
+    echo "no test passed in rootless mode"
     exit 1
 fi
 

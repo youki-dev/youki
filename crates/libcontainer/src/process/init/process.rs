@@ -35,7 +35,7 @@ use crate::rootfs::device::{open_device_fd, verify_dev_null};
 use crate::seccomp;
 use crate::syscall::{Syscall, SyscallError};
 use crate::user_ns::UserNamespaceConfig;
-use crate::{apparmor, capabilities, hooks, tty, utils};
+use crate::{apparmor, capabilities, hooks, selinux, tty, utils};
 
 // Some variables are unused in the case where libseccomp feature is not enabled.
 #[allow(unused_variables)]
@@ -203,6 +203,18 @@ pub fn container_init_process(
         })?;
     }
 
+    if let Some(label) = ctx
+        .process
+        .selinux_label()
+        .as_deref()
+        .filter(|label| !label.is_empty())
+    {
+        selinux::set_exec_label(label).map_err(|err| {
+            tracing::error!(?err, "failed to set the SELinux process label");
+            InitProcessError::Selinux(err)
+        })?;
+    }
+
     if let Some(umask) = ctx.process.user().umask() {
         match Mode::from_bits(umask) {
             Some(mode) => {
@@ -268,7 +280,11 @@ pub fn container_init_process(
         // that the container user cannot access.
         match unistd::chdir(ctx.process.cwd()) {
             std::result::Result::Ok(_) => false,
-            Err(nix::Error::EPERM) => true,
+            // The container user may have access to a directory that the user
+            // running youki does not, e.g. a volume owned by the container
+            // user. Try again after setting up the user. chdir(2) reports
+            // missing search permission as EACCES.
+            Err(nix::Error::EACCES | nix::Error::EPERM) => true,
             Err(e) => {
                 tracing::error!(?e, "failed to chdir");
                 return Err(InitProcessError::NixOther(e));

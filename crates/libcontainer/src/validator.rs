@@ -10,6 +10,7 @@ use oci_spec::runtime::{
 
 use crate::container::mount_validation::validate_idmapped_mounts;
 use crate::error::ErrInvalidSpec;
+use crate::selinux::{self, SelinuxError};
 use crate::utils::is_in_new_userns;
 
 pub struct Validator;
@@ -25,6 +26,11 @@ impl Validator {
         Self::validate_spec_for_intel_rdt(spec)?;
         Self::validate_spec_for_time_namespace(spec)?;
         Self::validate_spec_for_seccomp(spec)?;
+        Self::validate_selinux_label(
+            spec.process()
+                .as_ref()
+                .and_then(|p| p.selinux_label().as_deref()),
+        )?;
         if let Some(resources) = spec.linux().as_ref().and_then(|l| l.resources().as_ref()) {
             Self::validate_resources(resources)?;
         }
@@ -66,6 +72,14 @@ impl Validator {
         }
 
         true
+    }
+
+    /// A process label on a host without SELinux is an error, as in runc's validateProcessSpec.
+    pub(crate) fn validate_selinux_label(label: Option<&str>) -> Result<(), ErrInvalidSpec> {
+        if label.is_some_and(|l| !l.is_empty()) && !selinux::is_enabled() {
+            return Err(SelinuxError::NotEnabled.into());
+        }
+        Ok(())
     }
 
     // check if given spec is valid for netDevices
@@ -1492,5 +1506,20 @@ mod tests {
 
         // No devices at all is fine too.
         Validator::validate_resources(&LinuxResources::default()).unwrap();
+    }
+
+    #[test]
+    fn test_validate_selinux_label() {
+        assert!(Validator::validate_selinux_label(None).is_ok());
+        assert!(Validator::validate_selinux_label(Some("")).is_ok());
+        let result = Validator::validate_selinux_label(Some("system_u:system_r:container_t:s0"));
+        if selinux::is_enabled() {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(ErrInvalidSpec::Selinux(SelinuxError::NotEnabled))
+            ));
+        }
     }
 }

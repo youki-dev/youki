@@ -1,11 +1,17 @@
-use anyhow::{Context, Ok, Result, ensure};
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use anyhow::{Context, Ok, Result, anyhow, ensure};
 use oci_spec::runtime::{
-    LinuxBuilder, LinuxDeviceBuilder, LinuxDeviceType, ProcessBuilder, Spec, SpecBuilder,
+    LinuxBuilder, LinuxDeviceBuilder, LinuxDeviceType, MountBuilder, ProcessBuilder, Spec,
+    SpecBuilder, get_default_mounts,
 };
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
-use crate::utils::test_inside_container;
-use crate::utils::test_utils::CreateOptions;
+use crate::utils::test_utils::{CreateOptions, check_container_created};
+use crate::utils::{
+    start_container, test_inside_container, test_outside_container, wait_container_running,
+};
 
 fn create_spec() -> Result<Spec> {
     let device1 = LinuxDeviceBuilder::default()
@@ -154,6 +160,55 @@ fn devices_missing_parent_dirs_test() -> TestResult {
     })
 }
 
+fn create_spec_bind_mounted_dev(dev: &Path) -> Result<Spec> {
+    let mut mounts = get_default_mounts();
+    mounts.retain(|m| !m.destination().starts_with("/dev"));
+
+    // The runtime reopens /dev/null during init, so it must be a real device.
+    for (source, destination) in [(dev, "/dev"), (Path::new("/dev/null"), "/dev/null")] {
+        mounts.push(
+            MountBuilder::default()
+                .source(source)
+                .destination(destination)
+                .typ("bind")
+                .options(vec!["bind".to_string()])
+                .build()?,
+        );
+    }
+
+    SpecBuilder::default()
+        .mounts(mounts)
+        .process(
+            ProcessBuilder::default()
+                .args(vec!["sleep".to_string(), "30".to_string()])
+                .build()?,
+        )
+        .build()
+        .context("failed to build spec")
+}
+
+fn bind_mounted_dev_test() -> TestResult {
+    // Reproduce the existing /dev/fd link without exposing the host's /dev (#4015).
+    let dev = test_result!(tempfile::tempdir().context("failed to create temporary /dev"));
+    test_result!(
+        symlink("/proc/self/fd", dev.path().join("fd")).context("failed to symlink /dev/fd")
+    );
+    let spec = test_result!(create_spec_bind_mounted_dev(dev.path()));
+
+    test_outside_container(&spec, &|data| {
+        test_result!(check_container_created(&data));
+        let start = test_result!(start_container(&data.id, &data.bundle));
+        let output = test_result!(start.wait_with_output().context("failed to wait for start"));
+        if !output.status.success() {
+            return TestResult::Failed(anyhow!(
+                "container start failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        wait_container_running(&data.id, &data.bundle).into()
+    })
+}
+
 pub fn get_devices_test() -> TestGroup {
     let mut device_test_group = TestGroup::new("devices");
 
@@ -172,6 +227,10 @@ pub fn get_devices_test() -> TestGroup {
         Box::new(test),
         Box::new(test_default_permissions),
         Box::new(test_missing_parent_dirs),
+        Box::new(Test::new(
+            "bind_mounted_dev",
+            Box::new(bind_mounted_dev_test),
+        )),
     ]);
 
     device_test_group
