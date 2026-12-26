@@ -45,6 +45,41 @@ fn process_test() -> TestResult {
     })
 }
 
+fn create_env_order_spec() -> Result<Spec> {
+    // HOME is not set, so the runtime has to add it.
+    let env = [
+        "TERM=vt100",
+        "NEW_LINE=\n",
+        "ZZZ=1",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "AAA=x=y",
+        "TERM=xterm",
+        "MMM=",
+    ]
+    .map(String::from);
+
+    SpecBuilder::default()
+        .process(
+            ProcessBuilder::default()
+                .args(vec![
+                    "runtimetest".to_string(),
+                    "process_env_order".to_string(),
+                ])
+                .env(env)
+                .build()?,
+        )
+        .build()
+        .context("failed to build spec")
+}
+
+// The variables have to be in the order of the spec, with only the last value
+// of the ones that are set more than once.
+fn process_env_order_test() -> TestResult {
+    let spec = test_result!(create_env_order_spec());
+
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
 const CWD_TEST_HOST_ID: u32 = 100_000;
 const CWD_TEST_USER: u32 = 42;
 
@@ -109,7 +144,12 @@ pub fn get_process_test() -> TestGroup {
         "process_cwd_user_only_test",
         Box::new(process_cwd_user_only_test),
     );
-    process_test_group.add(vec![Box::new(test), Box::new(cwd_user_only_test)]);
+    let env_order_test = Test::new("process_env_order_test", Box::new(process_env_order_test));
+    process_test_group.add(vec![
+        Box::new(test),
+        Box::new(cwd_user_only_test),
+        Box::new(env_order_test),
+    ]);
 
     process_test_group
 }
