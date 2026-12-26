@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
 
+use nix::fcntl::{OFlag, open};
 use nix::mount::{MntFlags, MsFlags};
 use nix::sched::CloneFlags;
-use nix::sys::stat::Mode;
+use nix::sys::stat::{Mode, fstat};
 use nix::sys::statfs::statfs;
 use nix::unistd::{self, Gid, Uid, dup2_stderr, dup2_stdin, dup2_stdout, setsid};
 use oci_spec::runtime::{
@@ -33,7 +34,7 @@ use crate::rootfs::RootFS;
 use crate::rootfs::device::{open_device_fd, verify_dev_null};
 #[cfg(feature = "libseccomp")]
 use crate::seccomp;
-use crate::syscall::{Syscall, SyscallError};
+use crate::syscall::{Syscall, SyscallError, linux};
 use crate::user_ns::UserNamespaceConfig;
 use crate::{apparmor, capabilities, hooks, selinux, tty, utils};
 
@@ -610,12 +611,22 @@ fn masked_paths(
 
     for path_str in paths {
         let path = Path::new(path_str);
-        if !path.exists() {
-            // Skip if the path does not exist.
-            continue;
-        }
+        // Open the path once, following symlinks as runc and crun do, so that the
+        // file that is checked is the one that gets masked.
+        let target = match open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT) => continue,
+            Err(err) => {
+                tracing::error!(?path, ?err, "failed to open masked path");
+                return Err(InitProcessError::MountPathMasked(SyscallError::Nix(err)));
+            }
+        };
+        let stat = fstat(&target).map_err(|err| {
+            tracing::error!(?path, ?err, "failed to stat masked path");
+            InitProcessError::MountPathMasked(SyscallError::Nix(err))
+        })?;
 
-        if path.is_dir() {
+        if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
             // Destination is a directory, mount a read-only tmpfs over the top of it.
             let label = match mount_label {
                 Some(l) => format!("context=\"{l}\""),
@@ -635,7 +646,7 @@ fn masked_paths(
                 })?;
         } else {
             // Destination is a file, bind mount /dev/null over the top of it.
-            syscall.mount_from_fd(&dev_null_fd, path).map_err(|err| {
+            mount_dev_null(&dev_null_fd, &target, syscall).map_err(|err| {
                 tracing::error!(
                     ?path,
                     ?err,
@@ -647,6 +658,29 @@ fn masked_paths(
     }
 
     Ok(())
+}
+
+// Bind mounts /dev/null on the file that target refers to. Unlike mount_from_fd,
+// this does not look up a path again, so it never mounts on a symlink itself.
+fn mount_dev_null(
+    dev_null_fd: &OwnedFd,
+    target: &OwnedFd,
+    syscall: &dyn Syscall,
+) -> std::result::Result<(), SyscallError> {
+    let mount_fd = syscall.open_tree(
+        dev_null_fd.as_raw_fd(),
+        None,
+        (libc::OPEN_TREE_CLOEXEC as libc::c_uint)
+            | (libc::OPEN_TREE_CLONE as libc::c_uint)
+            | (libc::AT_EMPTY_PATH as libc::c_uint),
+    )?;
+    syscall.move_mount(
+        mount_fd.as_fd(),
+        None,
+        target.as_fd(),
+        None,
+        linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+    )
 }
 
 // Enter into rest of namespace. Note, we already entered into user and pid
@@ -1322,8 +1356,8 @@ mod tests {
 
         let paths = vec!["/doesnotexist".to_string()];
         assert!(super::masked_paths(&paths, &None, syscall.as_ref()).is_ok());
-        let got = mocks.get_mount_from_fd_args();
-        assert_eq!(0, got.len());
+        assert_eq!(0, mocks.get_open_tree_args().len());
+        assert_eq!(0, mocks.get_move_mount_args().len());
         let got = mocks.get_mount_args();
         assert_eq!(0, got.len());
     }
@@ -1331,18 +1365,103 @@ mod tests {
     #[test]
     fn test_masked_path_mounts_via_fd() -> Result<()> {
         let syscall = create_syscall();
+        let mocks = syscall
+            .as_any()
+            .downcast_ref::<TestHelperSyscall>()
+            .unwrap();
         let paths = vec!["/proc/sys/kernel/core_pattern".to_string()];
         super::masked_paths(&paths, &None, syscall.as_ref()).map_err(anyhow::Error::from)?;
 
-        let got = syscall
+        // /dev/null is cloned from its fd, and moved onto the fd of the target.
+        let got = mocks.get_open_tree_args();
+        assert_eq!(1, got.len());
+        assert_eq!(None, got[0].path);
+        assert_eq!(Some(PathBuf::from("/dev/null")), got[0].dirfd_path);
+        let got = mocks.get_move_mount_args();
+        assert_eq!(1, got.len());
+        assert_eq!(None, got[0].to_path);
+        assert_eq!(
+            Some(PathBuf::from("/proc/sys/kernel/core_pattern")),
+            got[0].to_dirfd_path
+        );
+        assert_eq!(
+            linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+            got[0].flags
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_masked_path_symlink_to_file() -> Result<()> {
+        // A symlink to a file gets the file masked, as with runc and crun, not
+        // the symlink itself.
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("file");
+        fs::write(&file, b"secrets")?;
+        let abs_link = tmp.path().join("abs-link");
+        std::os::unix::fs::symlink(&file, &abs_link)?;
+        let rel_link = tmp.path().join("rel-link");
+        std::os::unix::fs::symlink("file", &rel_link)?;
+
+        let syscall = create_syscall();
+        let mocks = syscall
             .as_any()
             .downcast_ref::<TestHelperSyscall>()
-            .unwrap()
-            .get_mount_from_fd_args();
-        assert_eq!(1, got.len());
-        let arg = &got[0];
-        assert!(arg.fd >= 0);
-        assert_eq!(PathBuf::from("/proc/sys/kernel/core_pattern"), arg.target);
+            .unwrap();
+        let paths = vec![
+            abs_link.to_string_lossy().to_string(),
+            rel_link.to_string_lossy().to_string(),
+        ];
+        super::masked_paths(&paths, &None, syscall.as_ref()).map_err(anyhow::Error::from)?;
+
+        let file = fs::canonicalize(&file)?;
+        let got = mocks.get_move_mount_args();
+        assert_eq!(2, got.len());
+        assert_eq!(Some(file.clone()), got[0].to_dirfd_path);
+        assert_eq!(Some(file), got[1].to_dirfd_path);
+        assert_eq!(0, mocks.get_mount_args().len());
+        Ok(())
+    }
+
+    #[test]
+    fn test_masked_path_open_error() -> Result<()> {
+        // Only a path that does not exist is skipped. Other errors are returned,
+        // as with runc.
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("file");
+        fs::write(&file, b"secrets")?;
+        let loop_link = tmp.path().join("loop");
+        std::os::unix::fs::symlink("loop", &loop_link)?;
+        let dangling_link = tmp.path().join("dangling");
+        std::os::unix::fs::symlink("doesnotexist", &dangling_link)?;
+
+        let syscall = create_syscall();
+        let mask = |path: &Path| {
+            let paths = vec![path.to_string_lossy().to_string()];
+            super::masked_paths(&paths, &None, syscall.as_ref())
+        };
+
+        assert!(mask(&dangling_link).is_ok());
+        for (path, errno) in [
+            (loop_link, nix::errno::Errno::ELOOP),
+            (file.join("child"), nix::errno::Errno::ENOTDIR),
+        ] {
+            let err = mask(&path).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InitProcessError::MountPathMasked(SyscallError::Nix(e)) if e == errno
+                ),
+                "unexpected error for {path:?}: {err:?}"
+            );
+        }
+
+        let mocks = syscall
+            .as_any()
+            .downcast_ref::<TestHelperSyscall>()
+            .unwrap();
+        assert_eq!(0, mocks.get_move_mount_args().len());
+        assert_eq!(0, mocks.get_mount_args().len());
         Ok(())
     }
 
@@ -1353,7 +1472,7 @@ mod tests {
             .as_any()
             .downcast_ref::<TestHelperSyscall>()
             .unwrap();
-        mocks.set_ret_err(ArgName::MountFromFd, || {
+        mocks.set_ret_err(ArgName::MoveMount, || {
             Err(SyscallError::Nix(nix::errno::Errno::ENOTDIR))
         });
 
@@ -1379,7 +1498,7 @@ mod tests {
             .as_any()
             .downcast_ref::<TestHelperSyscall>()
             .unwrap();
-        mocks.set_ret_err(ArgName::MountFromFd, || {
+        mocks.set_ret_err(ArgName::MoveMount, || {
             Err(SyscallError::Nix(nix::errno::Errno::ENOTDIR))
         });
 
@@ -1407,7 +1526,7 @@ mod tests {
             .as_any()
             .downcast_ref::<TestHelperSyscall>()
             .unwrap();
-        mocks.set_ret_err(ArgName::MountFromFd, || {
+        mocks.set_ret_err(ArgName::MoveMount, || {
             Err(SyscallError::Nix(nix::errno::Errno::UnknownErrno))
         });
 
