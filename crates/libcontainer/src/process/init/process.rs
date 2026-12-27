@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
@@ -15,6 +16,7 @@ use oci_spec::runtime::{
     IOPriorityClass, LinuxIOPriority, LinuxNamespaceType, LinuxNetDevice, LinuxPersonalityDomain,
     LinuxSchedulerFlag, LinuxSchedulerPolicy, Scheduler, Spec, User,
 };
+use pathrs::Root;
 use pathrs::flags::OpenFlags;
 use pathrs::procfs::{ProcfsBase, ProcfsHandle, ProcfsHandleBuilder};
 
@@ -32,6 +34,7 @@ use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::{channel, memory_policy};
 use crate::rootfs::RootFS;
 use crate::rootfs::device::{open_device_fd, verify_dev_null};
+use crate::rootfs::utils::mkdir_all;
 #[cfg(feature = "libseccomp")]
 use crate::seccomp;
 use crate::syscall::{Syscall, SyscallError, linux};
@@ -148,6 +151,8 @@ pub fn container_init_process(
         if let Some(kernel_params) = ctx.linux.sysctl() {
             sysctl(kernel_params)?;
         }
+
+        create_cwd(ctx.process.cwd())?;
     }
 
     // Setup console AFTER reopen_dev_null (for init) or at start (for exec).
@@ -1103,6 +1108,26 @@ fn configure_container_network_devices(
     Ok(())
 }
 
+// Creates the cwd of the container process if it does not exist, as runc and crun do.
+// This must run after pivot_root, so that the path is resolved inside the container,
+// and before the rootfs is made read-only.
+fn create_cwd(cwd: &Path) -> Result<()> {
+    // Without a mount namespace, a relative path is resolved outside of the rootfs.
+    if !cwd.is_absolute() {
+        return Ok(());
+    }
+
+    // pathrs does not follow magic links, which can lead out of the rootfs even after
+    // pivot_root.
+    let root = Root::open("/")?;
+    if let Err(err) = mkdir_all(&root, cwd, &fs::Permissions::from_mode(0o755)) {
+        // The cwd may still be usable, e.g. if only the container user can reach it. The
+        // chdir before or after setting up the user reports the error if it is not.
+        tracing::debug!(?err, ?cwd, "failed to create cwd");
+    }
+    Ok(())
+}
+
 // verifyCwd ensures that the current directory is actually inside the mount
 // namespace root of the current process.
 // Please refer to https://github.com/opencontainers/runc/security/advisories/GHSA-xr7r-f8xq-vfvv for more details.
@@ -1159,6 +1184,68 @@ mod tests {
     use super::*;
     use crate::syscall::syscall::create_syscall;
     use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
+
+    #[test]
+    fn test_create_cwd_without_access() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let private = tmp.path().join("private");
+        let dir = private.join("dir");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(&dir)?;
+        std::os::unix::fs::symlink(&dir, &link)?;
+
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+        let results = [create_cwd(&dir), create_cwd(&link)];
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_ignores_relative_path() -> Result<()> {
+        // Relative to the directory the tests run in, which stands for the host here.
+        let relative = Path::new("youki-relative-cwd/dir");
+        create_cwd(relative)?;
+        let created = relative.exists();
+        // Do not leave it behind, or the next run fails as well.
+        let _ = fs::remove_dir_all("youki-relative-cwd");
+        assert!(!created);
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_creates_missing_parents() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, tmp.path().join("link"))?;
+
+        create_cwd(&tmp.path().join("a/b"))?;
+        create_cwd(&tmp.path().join("link/c"))?;
+        assert!(tmp.path().join("a/b").is_dir());
+        assert!(target.join("c").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_does_not_follow_magic_links() -> Result<()> {
+        // The directory stands for one outside of the container, which a magic link
+        // can reach even after pivot_root.
+        let outside = tempfile::tempdir()?;
+        let dir = fs::File::open(outside.path())?;
+        let magic = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let tmp = tempfile::tempdir()?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&magic, &link)?;
+
+        create_cwd(&magic.join("direct"))?;
+        create_cwd(&link.join("symlink"))?;
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_reopen_dev_null_keeps_stdout_writable() -> Result<()> {

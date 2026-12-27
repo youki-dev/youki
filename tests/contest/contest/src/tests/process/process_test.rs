@@ -4,7 +4,7 @@ use std::os::unix::fs::{PermissionsExt, chown};
 use anyhow::{Context, Ok, Result, bail};
 use oci_spec::runtime::{
     LinuxBuilder, LinuxIdMappingBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, ProcessBuilder,
-    Spec, SpecBuilder, UserBuilder, get_default_namespaces,
+    RootBuilder, Spec, SpecBuilder, UserBuilder, get_default_namespaces,
 };
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
@@ -101,6 +101,31 @@ fn process_cwd_user_only_test() -> TestResult {
     })
 }
 
+fn create_cwd_missing_spec() -> Result<Spec> {
+    SpecBuilder::default()
+        .root(
+            RootBuilder::default()
+                .path("rootfs")
+                .readonly(true)
+                .build()?,
+        )
+        .process(
+            ProcessBuilder::default()
+                .args(vec!["runtimetest".to_string(), "process".to_string()])
+                .cwd("/missing/dir")
+                .build()?,
+        )
+        .build()
+        .context("failed to build spec")
+}
+
+// The runtime creates the cwd if it does not exist, also if the rootfs is read-only.
+fn process_cwd_missing_test() -> TestResult {
+    let spec = test_result!(create_cwd_missing_spec());
+
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
 pub fn get_process_test() -> TestGroup {
     let mut process_test_group = TestGroup::new("process");
 
@@ -109,7 +134,15 @@ pub fn get_process_test() -> TestGroup {
         "process_cwd_user_only_test",
         Box::new(process_cwd_user_only_test),
     );
-    process_test_group.add(vec![Box::new(test), Box::new(cwd_user_only_test)]);
+    let cwd_missing_test = Test::new(
+        "process_cwd_missing_test",
+        Box::new(process_cwd_missing_test),
+    );
+    process_test_group.add(vec![
+        Box::new(test),
+        Box::new(cwd_user_only_test),
+        Box::new(cwd_missing_test),
+    ]);
 
     process_test_group
 }
