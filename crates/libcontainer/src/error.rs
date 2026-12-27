@@ -106,6 +106,8 @@ pub enum ErrInvalidSpec {
     IoPriority,
     #[error("invalid scheduler config for process: {0}")]
     Scheduler(String),
+    #[error("process.cwd must be an absolute path")]
+    ProcessCwdNotAbsolute,
     #[error("cannot allocate tty if youki will detach without setting console socket")]
     ConsoleSocketRequired,
     #[error("cannot use console socket if youki will not detach or allocate tty")]

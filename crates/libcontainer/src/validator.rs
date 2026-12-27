@@ -34,6 +34,11 @@ impl Validator {
                 .as_ref()
                 .and_then(|p| p.selinux_label().as_deref()),
         )?;
+        if let Some(process) = spec.process()
+            && !process.cwd().is_absolute()
+        {
+            return Err(ErrInvalidSpec::ProcessCwdNotAbsolute);
+        }
         if let Some(resources) = spec.linux().as_ref().and_then(|l| l.resources().as_ref()) {
             Self::validate_resources(resources)?;
         }
@@ -1598,6 +1603,23 @@ mod tests {
                 result,
                 Err(ErrInvalidSpec::Selinux(SelinuxError::NotEnabled))
             ));
+        }
+    }
+    #[test]
+    fn test_validate_process_cwd() {
+        let cases = [("tmp", false), ("", false), ("/tmp", true)];
+        for (cwd, expected_ok) in cases {
+            let path = PathBuf::from(cwd);
+            let process = ProcessBuilder::default().cwd(path).build().unwrap();
+
+            let spec = SpecBuilder::default().process(process).build().unwrap();
+
+            let result = Validator::validate_spec(&spec, false);
+            assert_eq!(
+                result.is_ok(),
+                expected_ok,
+                "expected a relative cwd to be rejected"
+            );
         }
     }
 }
