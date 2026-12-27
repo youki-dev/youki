@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
@@ -16,6 +16,7 @@ use oci_spec::runtime::{
     IOPriorityClass, LinuxIOPriority, LinuxNamespaceType, LinuxNetDevice, LinuxPersonalityDomain,
     LinuxSchedulerFlag, LinuxSchedulerPolicy, Scheduler, Spec, User,
 };
+use pathrs::Root;
 use pathrs::flags::OpenFlags;
 use pathrs::procfs::{ProcfsBase, ProcfsHandle, ProcfsHandleBuilder};
 
@@ -33,6 +34,7 @@ use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::{channel, memory_policy};
 use crate::rootfs::RootFS;
 use crate::rootfs::device::{open_device_fd, verify_dev_null};
+use crate::rootfs::utils::mkdir_all;
 #[cfg(feature = "libseccomp")]
 use crate::seccomp;
 use crate::syscall::{Syscall, SyscallError, linux};
@@ -1115,28 +1117,15 @@ fn create_cwd(cwd: &Path) -> Result<()> {
         return Ok(());
     }
 
-    match fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(cwd)
-    {
-        // A cwd that only the container user can reach gives PermissionDenied, or
-        // AlreadyExists, e.g. if it is a symlink. The chdir before or after setting
-        // up the user reports the error if the cwd cannot be used.
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => {
-            tracing::error!(?err, ?cwd, "failed to create cwd");
-            Err(InitProcessError::Io(err))
-        }
-        std::result::Result::Ok(()) => Ok(()),
+    // pathrs does not follow magic links, which can lead out of the rootfs even after
+    // pivot_root.
+    let root = Root::open("/")?;
+    if let Err(err) = mkdir_all(&root, cwd, &fs::Permissions::from_mode(0o755)) {
+        // The cwd may still be usable, e.g. if only the container user can reach it. The
+        // chdir before or after setting up the user reports the error if it is not.
+        tracing::debug!(?err, ?cwd, "failed to create cwd");
     }
+    Ok(())
 }
 
 // verifyCwd ensures that the current directory is actually inside the mount
@@ -1182,7 +1171,6 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use anyhow::Result;
@@ -1221,7 +1209,41 @@ mod tests {
         // Relative to the directory the tests run in, which stands for the host here.
         let relative = Path::new("youki-relative-cwd/dir");
         create_cwd(relative)?;
-        assert!(!relative.exists());
+        let created = relative.exists();
+        // Do not leave it behind, or the next run fails as well.
+        let _ = fs::remove_dir_all("youki-relative-cwd");
+        assert!(!created);
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_creates_missing_parents() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, tmp.path().join("link"))?;
+
+        create_cwd(&tmp.path().join("a/b"))?;
+        create_cwd(&tmp.path().join("link/c"))?;
+        assert!(tmp.path().join("a/b").is_dir());
+        assert!(target.join("c").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_does_not_follow_magic_links() -> Result<()> {
+        // The directory stands for one outside of the container, which a magic link
+        // can reach even after pivot_root.
+        let outside = tempfile::tempdir()?;
+        let dir = fs::File::open(outside.path())?;
+        let magic = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let tmp = tempfile::tempdir()?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&magic, &link)?;
+
+        create_cwd(&magic.join("direct"))?;
+        create_cwd(&link.join("symlink"))?;
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
         Ok(())
     }
 
