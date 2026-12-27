@@ -270,7 +270,9 @@ pub fn get_test_group() -> TestGroup {
     );
     let allow_all_deny = ConditionalTest::new(
         "deny_rule_on_allow_all_is_enforced",
-        Box::new(can_run),
+        // TODO: Remove once opencontainers/cgroups#109
+        // is included in the runc version used by CI.
+        Box::new(|| can_run() && !is_runtime_runc()),
         Box::new(test_deny_rule_on_allow_all_is_enforced),
     );
     let redundant_deny = ConditionalTest::new(

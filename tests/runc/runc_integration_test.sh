@@ -31,32 +31,54 @@ cd "$RUNC_DIR"
 
 sudo make test-binaries
 
-readarray -t TEST_NAMES < "$PATTERN_FILE"
+readarray -t ENTRIES < "$PATTERN_FILE"
+
+log_dir=$(mktemp -d)
+log="$log_dir/log"
 
 # script(1) reacts to EOF on its stdin, which CI gives it, by writing a
 # character into the PTY. Tests that run a container with a terminal read it
 # back as "^@" in the output and fail, with runc too. Keep stdin open instead.
 exec {stdin_keeper}< <(exec sleep infinity)
 stdin_keeper_pid=$!
-trap 'kill "$stdin_keeper_pid" 2>/dev/null' EXIT
+trap 'kill "$stdin_keeper_pid" 2>/dev/null || true; rm -rf "$log_dir"' EXIT
 
 failed=0
-for name in "${TEST_NAMES[@]}"; do
-  if [[ $name =~ ^\[skip\] ]]; then
-    echo "skip: $name"
+for entry in "${ENTRIES[@]}"; do
+  if [[ $entry =~ ^\[skip\] ]]; then
+    echo "skip: $entry"
     continue
   fi
 
-  # escape [](){}+?*.,'
-  TEST_CASE=$(echo "$name" | sed 's/\\/\\\\/g; s/\[/\\[/g; s/\]/\\]/g; s/(/\\(/g; s/)/\\)/g; s/+/\\+/g; s/?/\\?/g; s/*/\\*/g; s/\./\\./g; s/{/\\{/g; s/}/\\}/g; s/,/\\,/g;')
-  echo "$TEST_CASE"
+  echo "$entry"
+  if [[ ! $entry =~ ^([A-Za-z0-9_.-]+\.bats):\ (.+)$ ]]; then
+    echo "FAIL: $entry (expected \"<file>.bats: <test name>\")" >&2
+    failed=$((failed + 1))
+    continue
+  fi
+  file=${BASH_REMATCH[1]}
+  # bats -f takes a regular expression, so escape the name.
+  filter="^$(sed 's/[][\\.|$(){}?+*^]/\\&/g' <<<"${BASH_REMATCH[2]}")\$"
+
+  # Create the log here: script runs as root and could make it unreadable.
+  : >"$log"
+  status=0
+  # script runs its command in the shell from $SHELL, so pass the file and the
+  # filter as variables instead of quoting them into the command.
   # Run timeout inside the PTY so it can terminate bats and its process group,
   # including helpers holding the console socket open. Escalate if TERM hangs.
-  if sudo -E PATH="$PATH" script -q -e -c "timeout --kill-after=10s $TEST_TIMEOUT bats -f \"^$TEST_CASE$\" -t tests/integration" <&"$stdin_keeper"; then
-    continue
-  else
-    status=$?
-    echo "FAIL: $name (exit status $status)" >&2
+  sudo -E PATH="$PATH" RUNC_TEST_FILE="tests/integration/$file" RUNC_TEST_FILTER="$filter" \
+    script -q -e -c "timeout --kill-after=10s $TEST_TIMEOUT bats -f \"\$RUNC_TEST_FILTER\" -t \"\$RUNC_TEST_FILE\"" "$log" \
+    <&"$stdin_keeper" || status=$?
+
+  # Bats before 1.14 exits 0 when the filter matches nothing, so check the plan
+  # it prints before the first test.
+  plan=$(grep -a -m 1 -oE $'^1\\.\\.[0-9]+\r?$' "$log" | tr -d '\r' || true)
+  if [[ $plan != 1..1 ]]; then
+    echo "FAIL: $entry (expected exactly one test, bats planned ${plan:-none}, exit status $status)" >&2
+    failed=$((failed + 1))
+  elif ((status != 0)); then
+    echo "FAIL: $entry (exit status $status)" >&2
     failed=$((failed + 1))
   fi
 done

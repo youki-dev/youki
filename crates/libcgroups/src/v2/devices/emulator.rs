@@ -11,8 +11,8 @@ use crate::common::{default_allow_devices, default_devices};
 //  1. just add used-defined rules one by one
 //  2. discard existing rules when encountering a rule with type='a', and change to deny/allow all
 //     list according the 'allow' of the rule
-//  3. bpf program will check rule one by one in *reversed* order, return action of first rule
-//     which matches device access operation
+//  3. bpf program will check rules in *reversed* order; each requested access bit is decided by
+//     the last rule that covers it, and bits no rule covers get the default action
 //
 
 // FIXME: should we use runc's implementation?
