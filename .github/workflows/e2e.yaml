@@ -217,6 +217,38 @@ jobs:
       - name: Validate tests on youki
         run: sudo ./scripts/contest.sh "$PWD/youki"
 
+  # Run the contest groups that support rootless mode as a non-root user.
+  contest-rootless:
+    runs-on: ubuntu-24.04
+    needs: [youki-build]
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        arch: [ "x86_64" ]
+        libc: [ "gnu", "musl" ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain and cache
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install just
+        uses: taiki-e/install-action@just
+      - name: Install requirements
+        run: sudo env PATH=$PATH just ci-prepare
+      - name: Download youki binary
+        uses: actions/download-artifact@v4
+        with:
+          name: youki-${{ matrix.arch }}-${{ matrix.libc }}
+      - name: Add the permission to run
+        run: chmod +x ./youki
+      - name: Build integration tests
+        run: just contest
+      - name: Disable AppArmor restrictions
+        run: echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      - name: Validate tests on youki (rootless)
+        # youki creates the cgroup through the systemd user session bus in XDG_RUNTIME_DIR.
+        # --no-deps keeps the downloaded youki binary instead of rebuilding it.
+        run: XDG_RUNTIME_DIR="/run/user/$(id -u)" just --no-deps test-contest-rootless
+
   # Run contest on Fedora with SELinux enforcing.
   fedora-contest:
     runs-on: ubuntu-24.04
