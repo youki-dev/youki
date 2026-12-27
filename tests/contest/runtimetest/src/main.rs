@@ -34,6 +34,7 @@ fn main() {
         // #endregion example_runtimetest_main
         "readonly_paths" => tests::validate_readonly_paths(&spec),
         "masked_paths" => tests::validate_masked_paths(&spec),
+        "masked_paths_symlink" => tests::validate_masked_paths_symlink(&spec),
         "set_host_name" => tests::validate_hostname(&spec),
         "mounts_recursive" => tests::validate_mounts_recursive(&spec),
         "mounts_recursive_rbind_ro" => tests::validate_mounts_recursive_rbind_ro(),
