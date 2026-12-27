@@ -46,7 +46,12 @@ pub mod prog {
         BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI, BPF_PROG_TYPE_CGROUP_DEVICE, BpfInsn,
     };
 
-    /// Loads a cgroup device program from `insns`, the instructions' bytes in native layout.
+    /// Loads a cgroup device program and returns its file descriptor.
+    ///
+    /// `insns` is the program's bytecode, as returned by `Program::bytecodes`: consecutive 8-byte
+    /// `struct bpf_insn` values in the kernel's native layout. Its length must be a multiple of 8;
+    /// any trailing bytes are ignored. The instructions are not validated here: the kernel's
+    /// verifier rejects an invalid program.
     pub fn load(license: &CStr, insns: &[u8]) -> Result<OwnedFd, super::BpfError> {
         let insns: Vec<BpfInsn> = insns
             .chunks_exact(std::mem::size_of::<BpfInsn>())
@@ -230,6 +235,26 @@ mod tests {
 
         // assert
         assert!(r.is_ok());
+    }
+
+    #[test]
+    #[serial(bpf_sys)] // mock contexts are shared
+    fn test_bpf_attach_error() {
+        // arrange
+        let attach = mock_bpf_sys::bpf_prog_attach_context();
+        let (prog_fd, cgroup_fd) = (any_fd(), any_fd());
+
+        // expect
+        attach
+            .expect()
+            .once()
+            .returning(|_, _, _, _| Err(Errno(libc::EPERM)));
+
+        // act
+        let r = prog::attach(prog_fd.as_fd(), cgroup_fd.as_fd());
+
+        // assert
+        assert!(matches!(r, Err(super::BpfError::Errno(Errno(libc::EPERM)))));
     }
 
     #[test]
