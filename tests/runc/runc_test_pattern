@@ -1,373 +1,373 @@
-[skip]runc run [unloaded apparmor profile]
-runc run no capability
-[skip]runc run with unknown capability
-runc run with new privileges
-runc run with some capabilities
-runc exec --cap
-[skip]runc exec --cap [ambient is set from spec]
-[skip]runc run [ambient caps not set in inheritable result in a warning]
-[skip]runc exec (cgroup v2, ro cgroupfs, new cgroupns) does not chown cgroup # skip test requires systemd
-[skip]runc exec (cgroup v2, rw cgroupfs, inherit cgroupns) does not chown cgroup # skip test requires systemd
-[skip]runc exec (cgroup v2, rw cgroupfs, new cgroupns) does chown cgroup # skip test requires systemd
-runc create (no limits + no cgrouppath + no permission) succeeds
-[skip]runc --cgroup-manager with an invalid value fails
-[skip]runc --systemd-cgroup conflicts with --cgroup-manager=cgroupfs
-[skip]runc --systemd-cgroup is the same as --cgroup-manager=systemd
-[skip]runc create (rootless + no limits + cgrouppath + no permission) fails with permission error # skip test requires rootless
-[skip]runc create (rootless + limits + no cgrouppath + no permission) fails with informative error # skip test requires rootless
-[skip]runc create (limits + cgrouppath + permission on the cgroup dir) succeeds
-runc exec (limits + cgrouppath + permission on the cgroup dir) succeeds
-[skip]runc exec (cgroup v2 + init process in non-root cgroup) succeeds
-[skip]runc run (cgroup v1 + unified resources should fail) # skip test requires cgroups_v1
-runc run (blkio weight)
-[skip]runc run (per-device io weight for bfq) # skip BFQ scheduler not available
-runc run (per-device multiple iops via unified)
-runc run (cpu.idle)
-[skip]runc run (hugetlb limits)
-[skip]runc run (pids.limit=0 means 1)
-runc run (pids.limit=-1 means unlimited)
-runc run (cgroup v2 resources.unified only)
-runc run (cgroup v2 resources.unified swap)
-runc run (cgroup v2 resources.unified override)
-runc run (cgroupv2 mount inside container)
-[skip]runc exec (cgroup v1+hybrid joins correct cgroup) # skip test requires cgroups_hybrid
-[skip]runc exec should refuse a paused container
-runc exec --ignore-paused
-[skip]runc run/create should error for a non-empty cgroup
-[skip]runc run/create should refuse pre-existing frozen cgroup # This test hangs when running with Youki
-[skip]checkpoint and restore with netdevice
-[skip]checkpoint and restore # skip test requires criu
-[skip]checkpoint and restore (bind mount, destination is symlink) # skip test requires criu
-[skip]checkpoint and restore (bind mount, destination resolves to invalid CRIU key)
-[skip]checkpoint and restore (with --debug) # skip test requires criu
-[skip]checkpoint and restore (cgroupns) # skip test requires criu
-[skip]checkpoint --pre-dump (bad --parent-path) # skip test requires criu
-[skip]checkpoint --pre-dump and restore # skip test requires criu
-[skip]checkpoint --lazy-pages and restore # skip test requires criu
-[skip]checkpoint and restore in external network namespace # skip test requires criu
-[skip]checkpoint and restore with container specific CRIU config # skip test requires criu
-[skip]checkpoint and restore with nested bind mounts # skip test requires criu
-[skip]checkpoint then restore into a different cgroup (via --manage-cgroups-mode ignore) # skip test requires criu
-[skip]checkpoint/restore and exec # skip test requires criu
-[skip]bash completion: commands
-[skip]bash completion: global options
-[skip]bash completion: command options
-[skip]bash completion: global options with arguments
-[skip]bash completion: option arguments
-[skip]runc exec [CPU affinity, only initial set from process.json]
-[skip]runc exec [CPU affinity, initial and final set from process.json]
-[skip]runc exec [CPU affinity, initial and final set from config.json]
-[skip]runc run [CPU affinity should reset]
-[skip]runc run [CPU affinity should reset to cgroup cpuset]
-[skip]runc exec [default CPU affinity should reset]
-[skip]runc exec [default CPU affinity should reset to cgroup cpuset]
-[skip]runc create[detect fd leak as comprehensively as possible]
-runc create
-[skip]runc create exec
-runc create --pid-file
-runc create --pid-file with new CWD
-runc create [shared pidns + rootless]
-runc exec --user with no access to cwd
-[skip]runc create sets up user before chdir to cwd if needed # skip test requires rootless
-runc create can chdir if runc has access
-[skip]global --debug
-[skip]global --debug to --log
-[skip]global --debug to --log --log-format 'text'
-[skip]global --debug to --log --log-format 'json'
-runc delete
-runc delete --force
-runc delete --force ignore not exist
-runc delete [host pidns + init gone]
-runc delete --force [host pidns + init gone]
-runc delete --force [paused container]
-[skip]runc delete --force in cgroupv1 with subcgroups # skip test requires cgroups_v1
-[skip]runc delete --force in cgroupv2 with subcgroups
-[skip]runc delete removes failed systemd unit # skip requires systemd >= v244
-runc run [redundant default /dev/tty]
-runc run [redundant default /dev/ptmx]
-runc run/update [device cgroup deny]
-runc run [device cgroup allow rw char device]
-runc run [device cgroup allow rm block device]
-[skip]runc exec vs systemctl daemon-reload # skip test requires systemd
-[skip]runc run [devices vs systemd NeedDaemonReload] # skip requires systemd >= v230
-non-empty HOME env is used
-empty HOME env var is overridden
-empty HOME env var is overridden with multiple overrides
-env var HOME is set only once
-env var override is set only once
-env var override
-env var with new-line is honored
-[skip]env [runc exec -p]
-[skip]env HOME is set for runc exec -p with no process.env
-[skip]events --stats
-[skip]events --stats with psi data # This test hangs when running with Youki
-[skip]events --stats with hugetlb
-[skip]events --interval default # This test hangs when running with Youki
-[skip]events --interval 1s
-[skip]events --interval 100ms
-[skip]events oom # This test hangs when running with Youki
-runc exec
-[skip]runc exec [exit codes] # This test hangs when running with Youki
-runc exec --pid-file
-runc exec --pid-file with new CWD
-runc exec ls -la
-runc exec ls -la with --cwd
-runc exec --env
-[skip]runc exec --user
-runc exec --user vs /dev/null ownership
-runc exec --additional-gids
-runc exec --preserve-fds
-[skip]runc --debug exec
-[skip]runc --debug --log exec
-[skip]runc exec --cgroup sub-cgroups [v1] # skip test requires cgroups_v1
-[skip]runc exec --cgroup subcgroup [v2]
-[skip]runc exec [init changes cgroup]
-[skip]runc exec [execve error]
-runc exec check default home
-[skip]runc -h
-[skip]runc command -h
-[skip]runc foo -h
-[skip]runc create [second createRuntime hook fails]
-[skip]runc create [hook fails]
-[skip]runc run [hook fails]
-[skip]runc run [startContainer hook should inherit process environment]
-runc run [hook's argv is preserved]
-[skip]runc run (hooks library tests)
-[skip]runc run [host mount ns] must not change host mounts propagation
-runc run [host mount ns + hooks]
-[skip]Check mount source fds are cleaned up with idmapped mounts [userns]
-[skip]simple idmap mount [userns]
-[skip]simple idmap mount [no userns]
-[skip]write to an idmap mount [userns] # This test hangs when running with Youki
-[skip]write to an idmap mount [no userns]
-[skip]idmap mount with propagation flag [userns]
-[skip]idmap mount with relative path [userns]
-[skip]idmap mount with bind mount [userns]
-[skip]idmap mount with bind mount [no userns]
-[skip]two idmap mounts (same mapping) with two bind mounts [userns]
-[skip]same idmap mount (different mappings) [userns]
-[skip]same idmap mount (different mappings) [no userns]
-[skip]multiple idmap mounts (different mappings) [userns]
-[skip]multiple idmap mounts (different mappings) [no userns]
-[skip]idmap mount (complicated mapping) [userns] # This test hangs when running with Youki
-[skip]idmap mount (complicated mapping) [no userns]
-[skip]idmap mount (non-recursive idmap) [userns]
-[skip]idmap mount (non-recursive idmap) [no userns]
-[skip]idmap mount (idmap flag) [userns]
-[skip]idmap mount (idmap flag) [no userns]
-[skip]idmap mount (ridmap flag) [userns]
-[skip]idmap mount (ridmap flag) [no userns]
-[skip]idmap mount (idmap flag, implied mapping) [userns]
-[skip]idmap mount (ridmap flag, implied mapping) [userns]
-[skip]idmap mount (idmap flag, implied mapping, userns join) [userns]
-[skip]ioprio_set is applied to process group
-[skip]kill detached busybox
-[skip]kill KILL [host pidns]
-[skip]kill KILL [host pidns + init gone]
-kill KILL [shared pidns]
-list
-[skip]list with non-existent root fails
-list with default non-existent root succeeds
-mask paths [file]
-mask paths [directory]
-[skip]mask paths [duplicate paths]
-[skip]mask paths [prohibit symlink /proc]
-[skip]mask paths [prohibit symlink /sys]
-[skip]mask paths [directories share tmpfs]
-mask paths [directory with read-only rootfs]
-runc run memory policy interleave without flags
-runc run memory policy bind static
-[skip]runc run and exec memory policy prefer relative
-[skip]runc run empty memory policy
-[skip]runc run memory policy with non-existing mode
-[skip]runc run memory policy with invalid flag
-runc run memory policy default with missing nodes
-[skip]runc run memory policy with missing mode
-[skip]runc run memory policy calls syscall with invalid arguments
-[skip]runc run memory policy bind way too large a node number
-runc run [tmpcopyup]
-runc run [bind mount]
-runc run [bind mount with rootfs-prefixed destination]
-runc run [ro tmpfs mount]
-[skip]runc run [ro /dev mount]
-runc run [tmpfs mount with absolute symlink]
-runc run [/proc is a symlink]
-runc run [setgid / + mkdirall]
-runc run [tmpfs mount mode= inherit]
-runc run [tmpfs mount explicit mode=]
-runc run [tmpfs mount mode=1777 default]
-runc run [ro /sys/fs/cgroup mounts]
-runc run [ro /sys/fs/cgroup mounts + cgroupns]
-[skip]runc run [mount order, container bind-mount source]
-[skip]runc run [mount order, container bind-mount source] (userns)
-[skip]runc run [mount order, container idmap source]
-[skip]runc run [mount order, container idmap source] (userns)
-[skip]runc run [bind mount through a dangling symlink component]
-[skip]runc run [bind mount through a trailing dangling symlink]
-runc run [readonly rootfs keeps nosuid,nodev]
-runc run [rootfsPropagation shared]
-[skip]runc run [rootfsPropagation, host mount ns] must fail
-runc run [rootfsPropagation slave]
-runc run [rbind,ro mount is read-only but not recursively]
-runc run [rbind,rro mount is recursively read-only]
-runc run [rbind,ro,rro mount is recursively read-only too]
-runc run [ check rbind,r*atime mounts]
-runc run [mount(8)-like behaviour: --bind with no options]
-[skip]runc run [mount(8)-unlike behaviour: --bind with clearing flag]
-[skip]runc run [implied-rw bind mount of a ro fuse sshfs mount]
-[skip]runc run [explicit-rw bind mount of a ro fuse sshfs mount]
-[skip]runc run [dev,exec,suid,atime bind mount of a nodev,nosuid,noexec,noatime fuse sshfs mount]
-[skip]runc run [ro bind mount of a nodev,nosuid,noexec fuse sshfs mount]
-[skip]runc run [ro,symfollow bind mount of a rw,nodev,nosymfollow fuse sshfs mount]
-[skip]runc run [ro,noexec bind mount of a nosuid,noatime fuse sshfs mount]
-[skip]runc run [bind mount {no,rel,strict}atime semantics]
-move network device to container network namespace
-move network device to container network namespace and restore it back
-move network device to precreated container network namespace
-move network device to precreated container network namespace and set ip address with global scope
-move network device to precreated container network namespace and set ip address without global scope
-move network device to precreated container network namespace and set mtu
-move network device to precreated container network namespace and set mac address
-move network device to precreated container network namespace and rename
-move network device to precreated container network namespace and rename and set mtu and mac and ip address
-runc run --no-pivot must not expose bare /proc
-[skip]runc run --no-pivot [host mount ns] must fail
-runc pause and resume
-runc pause and resume with nonexist container
-runc run personality for i686
-runc run personality with exec for i686
-runc run personality for x86_64
-runc run personality with exec for x86_64
-runc run with personality syscall blocked by seccomp
-[skip]runc create [ --pidfd-socket ] 
-[skip]runc run [ --pidfd-socket ] 
-[skip]runc exec [ --pidfd-socket ] [cgroups_v1]  # skip test requires cgroups_v1
-[skip]runc exec [ --pidfd-socket ] [cgroups_v2] 
-ps
-ps -f json
-ps -e -x
-ps after the container stopped
-runc run with RLIMIT_NOFILE(The same as system's hard value)
-runc run with RLIMIT_NOFILE(Bigger than system's hard value)
-runc run with RLIMIT_NOFILE(Smaller than system's hard value)
-runc exec with RLIMIT_NOFILE(The same as system's hard value)
-runc exec with RLIMIT_NOFILE(Bigger than system's hard value)
-runc exec with RLIMIT_NOFILE(Smaller than system's hard value)
-global --root
-runc run
-runc run --keep
-runc run --keep (check cgroup exists)
-runc run [hostname domainname]
-runc run with tmpfs
-runc run with tmpfs perms
-[skip]runc run [/proc/self/exe clone]
-[skip]runc run [joining existing container namespaces]
-[skip]runc run [execve error]
-runc run check default home
-[skip]runc run [rootfs is /] must fail
-[skip]runc run [seccomp SCMP_ACT_KILL kills init]
-[skip]runc run [SIGTTIN and SIGTTOU are not caught]
-[skip]scheduler is applied
-[skip]scheduler vs cpus
-[skip]runc run [seccomp] (SCMP_ACT_NOTIFY old kernel) # skip requires kernel < 5.6
-runc run [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges false)
-runc run [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges true)
-[skip]runc run [seccomp] (SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV)
-[skip]runc exec [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges false)
-[skip]runc exec [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges true)
-runc run [seccomp] (SCMP_ACT_NOTIFY important syscalls noNewPrivileges false)
-runc run [seccomp] (SCMP_ACT_NOTIFY important syscalls noNewPrivileges true)
-runc run [seccomp] (ignore listener path if no notify act)
-runc run [seccomp] (SCMP_ACT_NOTIFY empty listener path and notify act)
-runc run [seccomp] (SCMP_ACT_NOTIFY wrong listener path)
-runc run [seccomp] (SCMP_ACT_NOTIFY wrong abstract listener path)
-runc run [seccomp] (SCMP_ACT_NOTIFY kill seccompagent)
-[skip]runc run [seccomp] (SCMP_ACT_NOTIFY no seccompagent)
-runc run [seccomp] (SCMP_ACT_NOTIFY error chmod)
-runc run [seccomp] (SCMP_ACT_NOTIFY write)
-runc run [seccomp] (SCMP_ACT_NOTIFY startContainer hook)
-runc run [seccomp] (SCMP_ACT_NOTIFY example config)
-[skip]runc run [seccomp -ENOSYS handling]
-runc run [seccomp defaultErrnoRet=ENXIO]
-runc run [seccomp] (SCMP_ACT_ERRNO default)
-runc run [seccomp] (SCMP_ACT_ERRNO explicit errno)
-[skip]runc run [seccomp] (errnoRet with unsupported action)
-[skip]runc run [seccomp] (SECCOMP_FILTER_FLAG_*)
-runc run [seccomp] (SCMP_ACT_KILL)
-[skip]runc run [seccomp] (startContainer hook)
-runc run [seccomp] (verify syscall compatibility after seccomp enforcement)
-[skip]runc run (no selinux label) # skip requires SELinux enabled
-[skip]runc run (custom selinux label) # skip requires SELinux enabled
-[skip]runc run (session keyring security label) # skip requires SELinux enabled
-[skip]runc exec (session keyring security label) # skip requires SELinux enabled
-[skip]runc run (session keyring security label + userns) # skip requires SELinux enabled
-[skip]runc exec (session keyring security label + userns) # skip requires SELinux enabled
-[skip]runc run (execve error + custom selinux label)
-spec generation cwd
-spec generation --bundle
-spec validator
-runc start
-runc run detached
-runc run detached ({u,g}id != 0)
-runc run detached --pid-file
-runc run detached --pid-file with new CWD
-runc run
-runc run ({u,g}id != 0)
-[skip]runc run as user with no exec bit but CAP_DAC_OVERRIDE set
-runc run with rootfs set to .
-runc run --pid-file
-runc run [rootless with host pidns]
-runc run [redundant seccomp rules]
-state (kill + delete)
-state (pause + resume)
-runc run [timens offsets with no timens]
-runc run [timens with no offsets]
-runc run [simple timens]
-runc exec [simple timens]
-runc run [simple timens + userns]
-runc run [stdin not a tty]
-runc run [tty ptsname]
-runc run [tty owner]
-[skip]runc run [tty owner] ({u,g}id != 0)
-runc exec [stdin not a tty]
-runc exec [tty ptsname]
-runc exec [tty owner]
-[skip]runc exec [tty owner] ({u,g}id != 0)
-[skip]runc exec [tty consolesize]
-runc create [terminal=false]
-runc run [terminal=false]
-runc run -d [terminal=false]
-umask
-[skip]update cgroup v1/v2 common limits
-[skip]update cgroup cpu limits
-[skip]update pids.limit
-[skip]cpu burst
-set cpu period with no quota
-[skip]set cpu period with no quota (invalid period)
-set cpu quota with no period
-[skip]update cpu period with no previous period/quota set
-[skip]update cpu quota with no previous period/quota set
-[skip]update cpu period in a pod cgroup with pod limit set # skip test requires cgroups_v1
-[skip]update cgroup cpu.idle
-[skip]update cgroup cpu.idle via systemd v252+ # skip requires systemd >= v252
-[skip]update cgroup v2 resources via unified map
-update cpuset parameters via resources.CPU
-update cpuset parameters via v2 unified map
-[skip]update cpuset cpus range via v2 unified map # skip test requires systemd
-[skip]update rt period and runtime # skip test requires cgroups_v1
-[skip]update devices [minimal transition rules]
-update paused container
-[skip]update memory vs CheckBeforeUpdate
-update per-device iops/bps values
-userns with simple mount
-[skip]userns with 2 inaccessible mounts
-[skip]userns with inaccessible mount + exec
-[skip]userns with bind mount before a cgroupfs mount # skip test requires cgroups_v1
-[skip]userns join other container userns
-[skip]userns join other container userns[selinux enabled] # skip requires SELinux enabled and in enforcing mode
-[skip]userns join other container userns [bind-mounted nsfd]
-[skip]userns join external namespaces [wrong userns owner]
-userns with network interface
-userns with network interface renamed
-[skip]userns with many id mappings [rootless newuidmap]
-[skip]runc version
+[skip]apparmor.bats: runc run [unloaded apparmor profile]
+capabilities.bats: runc run no capability
+[skip]capabilities.bats: runc run with unknown capability
+capabilities.bats: runc run with new privileges
+capabilities.bats: runc run with some capabilities
+capabilities.bats: runc exec --cap
+[skip]capabilities.bats: runc exec --cap [ambient is set from spec]
+[skip]capabilities.bats: runc run [ambient caps not set in inheritable result in a warning]
+[skip]cgroup_delegation.bats: runc exec (cgroup v2, ro cgroupfs, new cgroupns) does not chown cgroup # skip test requires systemd
+[skip]cgroup_delegation.bats: runc exec (cgroup v2, rw cgroupfs, inherit cgroupns) does not chown cgroup # skip test requires systemd
+[skip]cgroup_delegation.bats: runc exec (cgroup v2, rw cgroupfs, new cgroupns) does chown cgroup # skip test requires systemd
+cgroups.bats: runc create (no limits + no cgrouppath + no permission) succeeds
+[skip]cgroups.bats: runc --cgroup-manager with an invalid value fails
+[skip]cgroups.bats: runc --systemd-cgroup conflicts with --cgroup-manager=cgroupfs
+[skip]cgroups.bats: runc --systemd-cgroup is the same as --cgroup-manager=systemd
+[skip]cgroups.bats: runc create (rootless + no limits + cgrouppath + no permission) fails with permission error # skip test requires rootless
+[skip]cgroups.bats: runc create (rootless + limits + no cgrouppath + no permission) fails with informative error # skip test requires rootless
+[skip]cgroups.bats: runc create (limits + cgrouppath + permission on the cgroup dir) succeeds
+cgroups.bats: runc exec (limits + cgrouppath + permission on the cgroup dir) succeeds
+[skip]cgroups.bats: runc exec (cgroup v2 + init process in non-root cgroup) succeeds
+[skip]cgroups.bats: runc run (cgroup v1 + unified resources should fail) # skip test requires cgroups_v1
+cgroups.bats: runc run (blkio weight)
+[skip]cgroups.bats: runc run (per-device io weight for bfq) # skip BFQ scheduler not available
+cgroups.bats: runc run (per-device multiple iops via unified)
+cgroups.bats: runc run (cpu.idle)
+[skip]cgroups.bats: runc run (hugetlb limits)
+[skip]cgroups.bats: runc run (pids.limit=0 means 1)
+cgroups.bats: runc run (pids.limit=-1 means unlimited)
+cgroups.bats: runc run (cgroup v2 resources.unified only)
+cgroups.bats: runc run (cgroup v2 resources.unified swap)
+cgroups.bats: runc run (cgroup v2 resources.unified override)
+cgroups.bats: runc run (cgroupv2 mount inside container)
+[skip]cgroups.bats: runc exec (cgroup v1+hybrid joins correct cgroup) # skip test requires cgroups_hybrid
+[skip]cgroups.bats: runc exec should refuse a paused container
+cgroups.bats: runc exec --ignore-paused
+[skip]cgroups.bats: runc run/create should error for a non-empty cgroup
+[skip]cgroups.bats: runc run/create should refuse pre-existing frozen cgroup # This test hangs when running with Youki
+[skip]checkpoint.bats: checkpoint and restore with netdevice
+[skip]checkpoint.bats: checkpoint and restore # skip test requires criu
+[skip]checkpoint.bats: checkpoint and restore (bind mount, destination is symlink) # skip test requires criu
+[skip]checkpoint.bats: checkpoint and restore (bind mount, destination resolves to invalid CRIU key)
+[skip]checkpoint.bats: checkpoint and restore (with --debug) # skip test requires criu
+[skip]checkpoint.bats: checkpoint and restore (cgroupns) # skip test requires criu
+[skip]checkpoint.bats: checkpoint --pre-dump (bad --parent-path) # skip test requires criu
+[skip]checkpoint.bats: checkpoint --pre-dump and restore # skip test requires criu
+[skip]checkpoint.bats: checkpoint --lazy-pages and restore # skip test requires criu
+[skip]checkpoint.bats: checkpoint and restore in external network namespace # skip test requires criu
+[skip]checkpoint.bats: checkpoint and restore with container specific CRIU config # skip test requires criu
+[skip]checkpoint.bats: checkpoint and restore with nested bind mounts # skip test requires criu
+[skip]checkpoint.bats: checkpoint then restore into a different cgroup (via --manage-cgroups-mode ignore) # skip test requires criu
+[skip]checkpoint.bats: checkpoint/restore and exec # skip test requires criu
+[skip]completion.bats: bash completion: commands
+[skip]completion.bats: bash completion: global options
+[skip]completion.bats: bash completion: command options
+[skip]completion.bats: bash completion: global options with arguments
+[skip]completion.bats: bash completion: option arguments
+[skip]cpu_affinity.bats: runc exec [CPU affinity, only initial set from process.json]
+[skip]cpu_affinity.bats: runc exec [CPU affinity, initial and final set from process.json]
+[skip]cpu_affinity.bats: runc exec [CPU affinity, initial and final set from config.json]
+[skip]cpu_affinity.bats: runc run [CPU affinity should reset]
+[skip]cpu_affinity.bats: runc run [CPU affinity should reset to cgroup cpuset]
+[skip]cpu_affinity.bats: runc exec [default CPU affinity should reset]
+[skip]cpu_affinity.bats: runc exec [default CPU affinity should reset to cgroup cpuset]
+[skip]create.bats: runc create[detect fd leak as comprehensively as possible]
+create.bats: runc create
+[skip]create.bats: runc create exec
+create.bats: runc create --pid-file
+create.bats: runc create --pid-file with new CWD
+create.bats: runc create [shared pidns + rootless]
+cwd.bats: runc exec --user with no access to cwd
+[skip]cwd.bats: runc create sets up user before chdir to cwd if needed # skip test requires rootless
+cwd.bats: runc create can chdir if runc has access
+[skip]debug.bats: global --debug
+[skip]debug.bats: global --debug to --log
+[skip]debug.bats: global --debug to --log --log-format 'text'
+[skip]debug.bats: global --debug to --log --log-format 'json'
+delete.bats: runc delete
+delete.bats: runc delete --force
+delete.bats: runc delete --force ignore not exist
+delete.bats: runc delete [host pidns + init gone]
+delete.bats: runc delete --force [host pidns + init gone]
+delete.bats: runc delete --force [paused container]
+[skip]delete.bats: runc delete --force in cgroupv1 with subcgroups # skip test requires cgroups_v1
+[skip]delete.bats: runc delete --force in cgroupv2 with subcgroups
+[skip]delete.bats: runc delete removes failed systemd unit # skip requires systemd >= v244
+dev.bats: runc run [redundant default /dev/tty]
+dev.bats: runc run [redundant default /dev/ptmx]
+dev.bats: runc run/update [device cgroup deny]
+dev.bats: runc run [device cgroup allow rw char device]
+dev.bats: runc run [device cgroup allow rm block device]
+[skip]dev.bats: runc exec vs systemctl daemon-reload # skip test requires systemd
+[skip]dev.bats: runc run [devices vs systemd NeedDaemonReload] # skip requires systemd >= v230
+env.bats: non-empty HOME env is used
+env.bats: empty HOME env var is overridden
+env.bats: empty HOME env var is overridden with multiple overrides
+env.bats: env var HOME is set only once
+env.bats: env var override is set only once
+env.bats: env var override
+env.bats: env var with new-line is honored
+[skip]env.bats: env [runc exec -p]
+[skip]env.bats: env HOME is set for runc exec -p with no process.env
+[skip]events.bats: events --stats
+[skip]events.bats: events --stats with psi data # This test hangs when running with Youki
+[skip]events.bats: events --stats with hugetlb
+[skip]events.bats: events --interval default # This test hangs when running with Youki
+[skip]events.bats: events --interval 1s
+[skip]events.bats: events --interval 100ms
+[skip]events.bats: events oom # This test hangs when running with Youki
+exec.bats: runc exec
+[skip]exec.bats: runc exec [exit codes] # This test hangs when running with Youki
+exec.bats: runc exec --pid-file
+exec.bats: runc exec --pid-file with new CWD
+exec.bats: runc exec ls -la
+exec.bats: runc exec ls -la with --cwd
+exec.bats: runc exec --env
+[skip]exec.bats: runc exec --user
+exec.bats: runc exec --user vs /dev/null ownership
+exec.bats: runc exec --additional-gids
+exec.bats: runc exec --preserve-fds
+[skip]exec.bats: runc --debug exec
+[skip]exec.bats: runc --debug --log exec
+[skip]exec.bats: runc exec --cgroup sub-cgroups [v1] # skip test requires cgroups_v1
+[skip]exec.bats: runc exec --cgroup subcgroup [v2]
+[skip]exec.bats: runc exec [init changes cgroup]
+[skip]exec.bats: runc exec [execve error]
+exec.bats: runc exec check default home
+[skip]help.bats: runc -h
+[skip]help.bats: runc command -h
+[skip]help.bats: runc foo -h
+[skip]hooks.bats: runc create [second createRuntime hook fails]
+[skip]hooks.bats: runc create [hook fails]
+[skip]hooks.bats: runc run [hook fails]
+[skip]hooks.bats: runc run [startContainer hook should inherit process environment]
+hooks.bats: runc run [hook's argv is preserved]
+[skip]hooks_so.bats: runc run (hooks library tests)
+[skip]host-mntns.bats: runc run [host mount ns] must not change host mounts propagation
+host-mntns.bats: runc run [host mount ns + hooks]
+[skip]idmap.bats: Check mount source fds are cleaned up with idmapped mounts [userns]
+[skip]idmap.bats: simple idmap mount [userns]
+[skip]idmap.bats: simple idmap mount [no userns]
+[skip]idmap.bats: write to an idmap mount [userns] # This test hangs when running with Youki
+[skip]idmap.bats: write to an idmap mount [no userns]
+[skip]idmap.bats: idmap mount with propagation flag [userns]
+[skip]idmap.bats: idmap mount with relative path [userns]
+[skip]idmap.bats: idmap mount with bind mount [userns]
+[skip]idmap.bats: idmap mount with bind mount [no userns]
+[skip]idmap.bats: two idmap mounts (same mapping) with two bind mounts [userns]
+[skip]idmap.bats: same idmap mount (different mappings) [userns]
+[skip]idmap.bats: same idmap mount (different mappings) [no userns]
+[skip]idmap.bats: multiple idmap mounts (different mappings) [userns]
+[skip]idmap.bats: multiple idmap mounts (different mappings) [no userns]
+[skip]idmap.bats: idmap mount (complicated mapping) [userns] # This test hangs when running with Youki
+[skip]idmap.bats: idmap mount (complicated mapping) [no userns]
+[skip]idmap.bats: idmap mount (non-recursive idmap) [userns]
+[skip]idmap.bats: idmap mount (non-recursive idmap) [no userns]
+[skip]idmap.bats: idmap mount (idmap flag) [userns]
+[skip]idmap.bats: idmap mount (idmap flag) [no userns]
+[skip]idmap.bats: idmap mount (ridmap flag) [userns]
+[skip]idmap.bats: idmap mount (ridmap flag) [no userns]
+[skip]idmap.bats: idmap mount (idmap flag, implied mapping) [userns]
+[skip]idmap.bats: idmap mount (ridmap flag, implied mapping) [userns]
+[skip]idmap.bats: idmap mount (idmap flag, implied mapping, userns join) [userns]
+[skip]ioprio.bats: ioprio_set is applied to process group
+[skip]kill.bats: kill detached busybox
+[skip]kill.bats: kill KILL [host pidns]
+[skip]kill.bats: kill KILL [host pidns + init gone]
+kill.bats: kill KILL [shared pidns]
+list.bats: list
+[skip]list.bats: list with non-existent root fails
+list.bats: list with default non-existent root succeeds
+mask.bats: mask paths [file]
+mask.bats: mask paths [directory]
+[skip]mask.bats: mask paths [duplicate paths]
+[skip]mask.bats: mask paths [prohibit symlink /proc]
+[skip]mask.bats: mask paths [prohibit symlink /sys]
+[skip]mask.bats: mask paths [directories share tmpfs]
+mask.bats: mask paths [directory with read-only rootfs]
+memorypolicy.bats: runc run memory policy interleave without flags
+memorypolicy.bats: runc run memory policy bind static
+[skip]memorypolicy.bats: runc run and exec memory policy prefer relative
+[skip]memorypolicy.bats: runc run empty memory policy
+[skip]memorypolicy.bats: runc run memory policy with non-existing mode
+[skip]memorypolicy.bats: runc run memory policy with invalid flag
+memorypolicy.bats: runc run memory policy default with missing nodes
+[skip]memorypolicy.bats: runc run memory policy with missing mode
+[skip]memorypolicy.bats: runc run memory policy calls syscall with invalid arguments
+[skip]memorypolicy.bats: runc run memory policy bind way too large a node number
+mounts.bats: runc run [tmpcopyup]
+mounts.bats: runc run [bind mount]
+mounts.bats: runc run [bind mount with rootfs-prefixed destination]
+mounts.bats: runc run [ro tmpfs mount]
+[skip]mounts.bats: runc run [ro /dev mount]
+mounts.bats: runc run [tmpfs mount with absolute symlink]
+mounts.bats: runc run [/proc is a symlink]
+mounts.bats: runc run [setgid / + mkdirall]
+mounts.bats: runc run [tmpfs mount mode= inherit]
+mounts.bats: runc run [tmpfs mount explicit mode=]
+mounts.bats: runc run [tmpfs mount mode=1777 default]
+mounts.bats: runc run [ro /sys/fs/cgroup mounts]
+mounts.bats: runc run [ro /sys/fs/cgroup mounts + cgroupns]
+[skip]mounts.bats: runc run [mount order, container bind-mount source]
+[skip]mounts.bats: runc run [mount order, container bind-mount source] (userns)
+[skip]mounts.bats: runc run [mount order, container idmap source]
+[skip]mounts.bats: runc run [mount order, container idmap source] (userns)
+[skip]mounts.bats: runc run [bind mount through a dangling symlink component]
+[skip]mounts.bats: runc run [bind mount through a trailing dangling symlink]
+mounts.bats: runc run [readonly rootfs keeps nosuid,nodev]
+mounts_propagation.bats: runc run [rootfsPropagation shared]
+[skip]mounts_propagation.bats: runc run [rootfsPropagation, host mount ns] must fail
+mounts_propagation_unsafe.bats: runc run [rootfsPropagation slave]
+mounts_recursive.bats: runc run [rbind,ro mount is read-only but not recursively]
+mounts_recursive.bats: runc run [rbind,rro mount is recursively read-only]
+mounts_recursive.bats: runc run [rbind,ro,rro mount is recursively read-only too]
+mounts_recursive.bats: runc run [ check rbind,r*atime mounts]
+mounts_sshfs.bats: runc run [mount(8)-like behaviour: --bind with no options]
+[skip]mounts_sshfs.bats: runc run [mount(8)-unlike behaviour: --bind with clearing flag]
+[skip]mounts_sshfs.bats: runc run [implied-rw bind mount of a ro fuse sshfs mount]
+[skip]mounts_sshfs.bats: runc run [explicit-rw bind mount of a ro fuse sshfs mount]
+[skip]mounts_sshfs.bats: runc run [dev,exec,suid,atime bind mount of a nodev,nosuid,noexec,noatime fuse sshfs mount]
+[skip]mounts_sshfs.bats: runc run [ro bind mount of a nodev,nosuid,noexec fuse sshfs mount]
+[skip]mounts_sshfs.bats: runc run [ro,symfollow bind mount of a rw,nodev,nosymfollow fuse sshfs mount]
+[skip]mounts_sshfs.bats: runc run [ro,noexec bind mount of a nosuid,noatime fuse sshfs mount]
+[skip]mounts_sshfs.bats: runc run [bind mount {no,rel,strict}atime semantics]
+netdev.bats: move network device to container network namespace
+netdev.bats: move network device to container network namespace and restore it back
+netdev.bats: move network device to precreated container network namespace
+netdev.bats: move network device to precreated container network namespace and set ip address with global scope
+netdev.bats: move network device to precreated container network namespace and set ip address without global scope
+netdev.bats: move network device to precreated container network namespace and set mtu
+netdev.bats: move network device to precreated container network namespace and set mac address
+netdev.bats: move network device to precreated container network namespace and rename
+netdev.bats: move network device to precreated container network namespace and rename and set mtu and mac and ip address
+no_pivot.bats: runc run --no-pivot must not expose bare /proc
+[skip]no_pivot.bats: runc run --no-pivot [host mount ns] must fail
+pause.bats: runc pause and resume
+pause.bats: runc pause and resume with nonexist container
+personality.bats: runc run personality for i686
+personality.bats: runc run personality with exec for i686
+personality.bats: runc run personality for x86_64
+personality.bats: runc run personality with exec for x86_64
+personality.bats: runc run with personality syscall blocked by seccomp
+[skip]pidfd-socket.bats: runc create [ --pidfd-socket ] 
+[skip]pidfd-socket.bats: runc run [ --pidfd-socket ] 
+[skip]pidfd-socket.bats: runc exec [ --pidfd-socket ] [cgroups_v1]  # skip test requires cgroups_v1
+[skip]pidfd-socket.bats: runc exec [ --pidfd-socket ] [cgroups_v2] 
+ps.bats: ps
+ps.bats: ps -f json
+ps.bats: ps -e -x
+ps.bats: ps after the container stopped
+rlimits.bats: runc run with RLIMIT_NOFILE(The same as system's hard value)
+rlimits.bats: runc run with RLIMIT_NOFILE(Bigger than system's hard value)
+rlimits.bats: runc run with RLIMIT_NOFILE(Smaller than system's hard value)
+rlimits.bats: runc exec with RLIMIT_NOFILE(The same as system's hard value)
+rlimits.bats: runc exec with RLIMIT_NOFILE(Bigger than system's hard value)
+rlimits.bats: runc exec with RLIMIT_NOFILE(Smaller than system's hard value)
+root.bats: global --root
+run.bats: runc run
+run.bats: runc run --keep
+run.bats: runc run --keep (check cgroup exists)
+run.bats: runc run [hostname domainname]
+run.bats: runc run with tmpfs
+run.bats: runc run with tmpfs perms
+[skip]run.bats: runc run [/proc/self/exe clone]
+[skip]run.bats: runc run [joining existing container namespaces]
+[skip]run.bats: runc run [execve error]
+run.bats: runc run check default home
+[skip]run.bats: runc run [rootfs is /] must fail
+[skip]run.bats: runc run [seccomp SCMP_ACT_KILL kills init]
+[skip]run.bats: runc run [SIGTTIN and SIGTTOU are not caught]
+[skip]scheduler.bats: scheduler is applied
+[skip]scheduler.bats: scheduler vs cpus
+[skip]seccomp-notify-compat.bats: runc run [seccomp] (SCMP_ACT_NOTIFY old kernel) # skip requires kernel < 5.6
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges false)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges true)
+[skip]seccomp-notify.bats: runc run [seccomp] (SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV)
+[skip]seccomp-notify.bats: runc exec [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges false)
+[skip]seccomp-notify.bats: runc exec [seccomp] (SCMP_ACT_NOTIFY noNewPrivileges true)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY important syscalls noNewPrivileges false)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY important syscalls noNewPrivileges true)
+seccomp-notify.bats: runc run [seccomp] (ignore listener path if no notify act)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY empty listener path and notify act)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY wrong listener path)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY wrong abstract listener path)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY kill seccompagent)
+[skip]seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY no seccompagent)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY error chmod)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY write)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY startContainer hook)
+seccomp-notify.bats: runc run [seccomp] (SCMP_ACT_NOTIFY example config)
+[skip]seccomp.bats: runc run [seccomp -ENOSYS handling]
+seccomp.bats: runc run [seccomp defaultErrnoRet=ENXIO]
+seccomp.bats: runc run [seccomp] (SCMP_ACT_ERRNO default)
+seccomp.bats: runc run [seccomp] (SCMP_ACT_ERRNO explicit errno)
+[skip]seccomp.bats: runc run [seccomp] (errnoRet with unsupported action)
+[skip]seccomp.bats: runc run [seccomp] (SECCOMP_FILTER_FLAG_*)
+seccomp.bats: runc run [seccomp] (SCMP_ACT_KILL)
+[skip]seccomp.bats: runc run [seccomp] (startContainer hook)
+seccomp.bats: runc run [seccomp] (verify syscall compatibility after seccomp enforcement)
+[skip]selinux.bats: runc run (no selinux label) # skip requires SELinux enabled
+[skip]selinux.bats: runc run (custom selinux label) # skip requires SELinux enabled
+[skip]selinux.bats: runc run (session keyring security label) # skip requires SELinux enabled
+[skip]selinux.bats: runc exec (session keyring security label) # skip requires SELinux enabled
+[skip]selinux.bats: runc run (session keyring security label + userns) # skip requires SELinux enabled
+[skip]selinux.bats: runc exec (session keyring security label + userns) # skip requires SELinux enabled
+[skip]selinux.bats: runc run (execve error + custom selinux label)
+spec.bats: spec generation cwd
+spec.bats: spec generation --bundle
+spec.bats: spec validator
+start.bats: runc start
+start_detached.bats: runc run detached
+start_detached.bats: runc run detached ({u,g}id != 0)
+start_detached.bats: runc run detached --pid-file
+start_detached.bats: runc run detached --pid-file with new CWD
+start_hello.bats: runc run
+start_hello.bats: runc run ({u,g}id != 0)
+[skip]start_hello.bats: runc run as user with no exec bit but CAP_DAC_OVERRIDE set
+start_hello.bats: runc run with rootfs set to .
+start_hello.bats: runc run --pid-file
+start_hello.bats: runc run [rootless with host pidns]
+start_hello.bats: runc run [redundant seccomp rules]
+state.bats: state (kill + delete)
+state.bats: state (pause + resume)
+timens.bats: runc run [timens offsets with no timens]
+timens.bats: runc run [timens with no offsets]
+timens.bats: runc run [simple timens]
+timens.bats: runc exec [simple timens]
+timens.bats: runc run [simple timens + userns]
+tty.bats: runc run [stdin not a tty]
+tty.bats: runc run [tty ptsname]
+tty.bats: runc run [tty owner]
+[skip]tty.bats: runc run [tty owner] ({u,g}id != 0)
+tty.bats: runc exec [stdin not a tty]
+tty.bats: runc exec [tty ptsname]
+tty.bats: runc exec [tty owner]
+[skip]tty.bats: runc exec [tty owner] ({u,g}id != 0)
+[skip]tty.bats: runc exec [tty consolesize]
+tty.bats: runc create [terminal=false]
+tty.bats: runc run [terminal=false]
+tty.bats: runc run -d [terminal=false]
+umask.bats: umask
+[skip]update.bats: update cgroup v1/v2 common limits
+[skip]update.bats: update cgroup cpu limits
+[skip]update.bats: update pids.limit
+[skip]update.bats: cpu burst
+update.bats: set cpu period with no quota
+[skip]update.bats: set cpu period with no quota (invalid period)
+update.bats: set cpu quota with no period
+[skip]update.bats: update cpu period with no previous period/quota set
+[skip]update.bats: update cpu quota with no previous period/quota set
+[skip]update.bats: update cpu period in a pod cgroup with pod limit set # skip test requires cgroups_v1
+[skip]update.bats: update cgroup cpu.idle
+[skip]update.bats: update cgroup cpu.idle via systemd v252+ # skip requires systemd >= v252
+[skip]update.bats: update cgroup v2 resources via unified map
+update.bats: update cpuset parameters via resources.CPU
+update.bats: update cpuset parameters via v2 unified map
+[skip]update.bats: update cpuset cpus range via v2 unified map # skip test requires systemd
+[skip]update.bats: update rt period and runtime # skip test requires cgroups_v1
+[skip]update.bats: update devices [minimal transition rules]
+update.bats: update paused container
+[skip]update.bats: update memory vs CheckBeforeUpdate
+update.bats: update per-device iops/bps values
+userns.bats: userns with simple mount
+[skip]userns.bats: userns with 2 inaccessible mounts
+[skip]userns.bats: userns with inaccessible mount + exec
+[skip]userns.bats: userns with bind mount before a cgroupfs mount # skip test requires cgroups_v1
+[skip]userns.bats: userns join other container userns
+[skip]userns.bats: userns join other container userns[selinux enabled] # skip requires SELinux enabled and in enforcing mode
+[skip]userns.bats: userns join other container userns [bind-mounted nsfd]
+[skip]userns.bats: userns join external namespaces [wrong userns owner]
+userns.bats: userns with network interface
+userns.bats: userns with network interface renamed
+[skip]userns.bats: userns with many id mappings [rootless newuidmap]
+[skip]version.bats: runc version
