@@ -84,6 +84,10 @@ test-dind:
 test-runc-comp *RUNTIME_BINARY:
     {{ cwd }}/tests/runc/runc_integration_test.sh {{RUNTIME_BINARY}}
 
+# regenerate the runc test pattern from the runc submodule's bats files
+update-runc-test-pattern:
+    {{ cwd }}/tests/runc/update_runc_test_pattern.sh
+
 # run containerd integration tests
 containerd-test: youki-dev
     vagrant up containerd2youki

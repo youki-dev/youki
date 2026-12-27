@@ -10,6 +10,17 @@ The list of tests to run is defined in `tests/runc/runc_test_pattern`.
 Each line must match the test name in runc’s Bats test files (the string in `@test "..."`).
 Prefix a line with `[skip]` to skip that test.
 
+After updating the runc submodule, regenerate the list from runc's Bats files:
+
+```console
+$ just update-runc-test-pattern
+```
+
+Tests are listed in Bats file name order, then in order of appearance.
+Existing lines keep their `[skip]` prefix and comments.
+New tests are added without `[skip]`, and tests removed from runc are dropped.
+Both are reported, so run the new tests and add `[skip]` to the ones that fail.
+
 ## Local
 
 ```console
