@@ -11,7 +11,7 @@ use super::init::process as init_process;
 use crate::error::MissingSpecError;
 use crate::namespaces::Namespaces;
 use crate::process::message::format_error_chain;
-use crate::process::{channel, cpu_affinity, fork};
+use crate::process::{channel, cpu_affinity, fork, host_env};
 use crate::utils::rootless_required;
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +47,12 @@ pub fn container_intermediate_process(
     intermediate_main_sender: &mut channel::MainSender,
     init_main_sender: &mut channel::MainSender,
 ) -> Result<()> {
+    // Do this first: until then, `/proc/<pid>/environ` of this process shows the host environment.
+    // The kernel reads that file from the initial stack, so pointing `environ` elsewhere is not
+    // enough. The copy stays readable for the cgroup manager below.
+    // SAFETY: this is a single threaded child process with its own copy of the memory.
+    let host_env = unsafe { host_env::move_to_heap()? };
+
     let (inter_sender, inter_receiver) = intermediate_chan;
     let (init_sender, init_receiver) = init_chan;
     let command = args.syscall.create_syscall();
@@ -98,6 +104,12 @@ pub fn container_intermediate_process(
         linux.resources().as_ref(),
         matches!(args.container_type, ContainerType::InitContainer),
     )?;
+
+    // The cgroup manager was the last reader of the host environment. Erase it before this
+    // process enters a namespace of the container or creates init: init inherits the memory, and
+    // a createContainer hook can read it before `setup_envs` runs.
+    // SAFETY: same child as above, and nothing else uses the copied strings.
+    unsafe { host_env.erase_unneeded() };
 
     // setting CPU affinity for tenant container after cgroup move
     if matches!(args.container_type, ContainerType::TenantContainer { .. }) {
