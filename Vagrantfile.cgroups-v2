@@ -1,0 +1,123 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# Standard development and testing VM using cgroups v2.
+# Includes the dependencies needed to build youki, containerd, and Podman.
+#
+# The repository checkout is synced to /vagrant/youki inside the VM.
+#
+# Usage (from the repository root):
+#   VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v2 vagrant up cgroups-v2
+#   VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v2 vagrant ssh cgroups-v2
+
+GO_VERSION = "1.24.3"
+
+Vagrant.configure("2") do |config|
+  config.vm.define "cgroups-v2" do |m|
+    m.vm.box = "bento/ubuntu-24.04"
+    m.vm.hostname = "youki-cgroups-v2"
+    m.vm.synced_folder ".", "/vagrant/youki", disabled: false
+
+    m.vm.provider "virtualbox" do |v|
+      v.memory = 8192
+      v.cpus = 4
+    end
+
+    m.vm.provision "dependencies", type: "shell" do |s|
+      s.inline = <<-'SHELL'
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y \
+          aardvark-dns \
+          bats \
+          btrfs-progs \
+          build-essential \
+          ca-certificates \
+          conmon \
+          curl \
+          docker.io \
+          git \
+          gperf \
+          jq \
+          just \
+          libassuan-dev \
+          libbtrfs-dev \
+          libcap-dev \
+          libclang-dev \
+          libdbus-glib-1-dev \
+          libdevmapper-dev \
+          libelf-dev \
+          libgpgme-dev \
+          libnet1-dev \
+          libnl-3-dev \
+          libprotobuf-c-dev \
+          libprotobuf-dev \
+          libseccomp-dev \
+          libssl-dev \
+          libsystemd-dev \
+          netavark \
+          pkg-config \
+          podman \
+          protobuf-c-compiler \
+          protobuf-compiler \
+          skopeo \
+          socat \
+          uuid-dev
+        systemctl enable --now docker
+
+        # Allow unprivileged user namespaces for rootless container tests.
+        printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' > /etc/sysctl.d/99-youki.conf
+        sysctl --system
+      SHELL
+    end
+
+    m.vm.provision "go", type: "shell" do |s|
+      s.inline = <<-SHELL
+        set -euo pipefail
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64)
+            GOARCH="amd64"
+            ;;
+          aarch64)
+            GOARCH="arm64"
+            ;;
+          *)
+            echo "Unsupported architecture: $ARCH" >&2
+            exit 1
+            ;;
+        esac
+
+        ARCHIVE="/tmp/go#{GO_VERSION}.linux-${GOARCH}.tar.gz"
+        if [ ! -x /usr/local/go/bin/go ] || [ "$(/usr/local/go/bin/go version 2>/dev/null | awk '{print $3}')" != "go#{GO_VERSION}" ]; then
+          curl -fsSL "https://go.dev/dl/go#{GO_VERSION}.linux-${GOARCH}.tar.gz" -o "$ARCHIVE"
+          rm -rf /usr/local/go
+          tar -C /usr/local -xzf "$ARCHIVE"
+        fi
+        ln -sf /usr/local/go/bin/go /usr/local/bin/go
+        ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+        echo 'export PATH="$PATH:/usr/local/go/bin"' > /etc/profile.d/go.sh
+        echo 'export GOPATH="$HOME/go"' >> /etc/profile.d/go.sh
+      SHELL
+    end
+
+    m.vm.provision "rust", type: "shell", privileged: false do |s|
+      s.inline = <<-'SHELL'
+        set -euo pipefail
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+      SHELL
+    end
+
+    m.vm.provision "verify-cgroups-v2", type: "shell" do |s|
+      s.inline = <<-'SHELL'
+        set -euo pipefail
+        if [ "$(stat -fc %T /sys/fs/cgroup)" != "cgroup2fs" ] || [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+          echo "ERROR: expected the unified cgroups v2 hierarchy, but /sys/fs/cgroup is not mounted as cgroups v2" >&2
+          exit 1
+        fi
+        echo "cgroups v2 is active"
+      SHELL
+    end
+  end
+end

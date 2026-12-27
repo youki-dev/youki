@@ -125,7 +125,7 @@ The User and Developer Documentation for youki is hosted at [https://youki-dev.g
 # 🎬 Getting Started
 
 Local build is only supported on Linux.
-For other platforms, please use the [Vagrantfile](#setting-up-vagrant) that we have prepared. You can also spin up a fully preconfigured development environment in the cloud with [GitHub Codespaces](https://docs.github.com/en/codespaces/getting-started/quickstart).
+For other platforms, please use the [standard Vagrant environments](#setting-up-vagrant) that we have prepared. You can also spin up a fully preconfigured development environment in the cloud with [GitHub Codespaces](https://docs.github.com/en/codespaces/getting-started/quickstart).
 
 ## Requires
 
@@ -279,24 +279,28 @@ just test-oci
 
 ### Setting up Vagrant
 
-You can try youki on platforms other than Linux by using the Vagrantfile we have prepared. We have prepared two environments for vagrant, namely rootless mode and rootful mode
+You can try youki on platforms other than Linux by using Vagrant. We provide two standard development and testing environments, one for cgroups v1 and one for cgroups v2. The cgroups v2 environment also includes Podman and containerd build dependencies. Both environments mount the repository checkout at `/vagrant/youki` inside the VM and use the `bento/ubuntu-24.04` box with the VirtualBox provider.
 
 ```bash
 git clone git@github.com:youki-dev/youki.git
 cd youki
 
-# If you want to develop in rootless mode, and this is the default mode
-vagrant up default
-vagrant ssh default
+# cgroups v1 environment
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v1 vagrant up cgroups-v1
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v1 vagrant ssh cgroups-v1
 
-# or if you want to develop in rootful mode
-vagrant up rootful
-vagrant ssh rootful
+# cgroups v2 environment (includes Podman and containerd dependencies)
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v2 vagrant up cgroups-v2
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v2 vagrant ssh cgroups-v2
 
 # in virtual machine
-cd youki
+cd /vagrant/youki
 just youki-dev # or youki-release
 ```
+
+The cgroups v1 environment updates the kernel boot parameters and reboots the VM during provisioning so the setting takes effect; provisioning therefore takes a little longer. You can check which cgroup hierarchy is active with `youki info` or `stat -fc %T /sys/fs/cgroup`.
+
+The repository root `Vagrantfile` still contains the older `default`, `rootful`, `containerd2youki`, and `podmane2e` machines. `just containerd-test` uses `containerd2youki`.
 
 # 👥 Community and Contributing
 

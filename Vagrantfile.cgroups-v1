@@ -1,0 +1,91 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# Standard development and testing VM using cgroups v1.
+#
+# The repository checkout is synced to /vagrant/youki inside the VM.
+#
+# Usage (from the repository root):
+#   VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v1 vagrant up cgroups-v1
+#   VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v1 vagrant ssh cgroups-v1
+
+Vagrant.configure("2") do |config|
+  config.vm.define "cgroups-v1" do |m|
+    m.vm.box = "bento/ubuntu-24.04"
+    m.vm.hostname = "youki-cgroups-v1"
+    m.vm.synced_folder ".", "/vagrant/youki", disabled: false
+
+    m.vm.provider "virtualbox" do |v|
+      v.memory = 4096
+      v.cpus = 4
+    end
+
+    # Ubuntu 24.04 boots with cgroup v2 by default. Add the kernel arguments
+    # that select the legacy cgroup v1 hierarchy and reboot before installing
+    # packages so the rest of the provisioning sees cgroups v1.
+    m.vm.provision "configure-cgroups-v1", type: "shell", reboot: true do |s|
+      s.inline = <<-'SHELL'
+        set -euo pipefail
+        GRUB_ARGS="systemd.unified_cgroup_hierarchy=0 systemd.legacy_systemd_cgroup_controller=1"
+        if ! grep -Eq '^GRUB_CMDLINE_LINUX=".*systemd\.unified_cgroup_hierarchy=0.*systemd\.legacy_systemd_cgroup_controller=1.*"' /etc/default/grub; then
+          if grep -q '^GRUB_CMDLINE_LINUX=' /etc/default/grub; then
+            sed -i -E "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"$GRUB_ARGS\"|" /etc/default/grub
+          else
+            echo "GRUB_CMDLINE_LINUX=\"$GRUB_ARGS\"" >> /etc/default/grub
+          fi
+          update-grub
+        fi
+      SHELL
+    end
+
+    m.vm.provision "dependencies", type: "shell" do |s|
+      s.inline = <<-'SHELL'
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y \
+          btrfs-progs \
+          build-essential \
+          ca-certificates \
+          curl \
+          docker.io \
+          git \
+          gperf \
+          just \
+          libbtrfs-dev \
+          libclang-dev \
+          libelf-dev \
+          libseccomp-dev \
+          libssl-dev \
+          libsystemd-dev \
+          pkg-config \
+          protobuf-compiler
+        systemctl enable --now docker
+
+        # Allow unprivileged user namespaces for rootless container tests.
+        printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' > /etc/sysctl.d/99-youki.conf
+        sysctl --system
+      SHELL
+    end
+
+    m.vm.provision "rust", type: "shell", privileged: false do |s|
+      s.inline = <<-'SHELL'
+        set -euo pipefail
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+      SHELL
+    end
+
+    m.vm.provision "verify-cgroups-v1", type: "shell" do |s|
+      s.inline = <<-'SHELL'
+        set -euo pipefail
+        if [ "$(stat -fc %T /sys/fs/cgroup)" = "cgroup2fs" ] \
+          || { [ -e /sys/fs/cgroup/unified ] && [ "$(stat -fc %T /sys/fs/cgroup/unified)" = "cgroup2fs" ]; } \
+          || [ ! -d /sys/fs/cgroup/memory ]; then
+          echo "ERROR: expected the legacy cgroups v1 hierarchy, but cgroups v1 is not active" >&2
+          exit 1
+        fi
+        echo "cgroups v1 is active"
+      SHELL
+    end
+  end
+end

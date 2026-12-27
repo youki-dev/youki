@@ -1,6 +1,9 @@
 # -*- mode: ruby -*-
 # vi: set ft=ruby :
 
+# For standard cgroups v1/v2 development environments, see
+# Vagrantfile.cgroups-v1 and Vagrantfile.cgroups-v2.
+
 CONTAINERD_2_YOUKI_GO_VERSION = "1.20.12"
 CONTAINERD_2_YOUKI_CONTAINERD_VERSION = "1.7.11"
 

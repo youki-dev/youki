@@ -8,6 +8,8 @@ Youki is a low level container runtime, which deals with the creation and manage
 
 Before you start working on developing youki, you should go through [the User documentation](../user/introduction.md) as it specifies the requirements and setup for running youki. For developing youki, you will need to install the dependencies and clone the repo, as specified in the [Basic Setup](../user/basic_setup.md) and [Basic Usage](../user/basic_usage.md) sections.
 
+On non-Linux hosts, or when testing both cgroup versions, use the standard Vagrant environments described in [the setup guide](../user/basic_setup.md#using-vagrant-to-run-youki-on-non-linux-platform). `Vagrantfile.cgroups-v1` provides a cgroups v1 VM, and `Vagrantfile.cgroups-v2` provides a cgroups v2 VM with Podman and containerd build dependencies.
+
 ## Testing while developing
 
 While developing youki, you can use unit tests to check individual components and integration tests to check the complete functionality of youki commands.

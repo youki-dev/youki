@@ -166,22 +166,28 @@ use liboci_cli::{...}
 
 ### Using Vagrant to run youki on non-Linux Platform
 
-As explained before, youki only support Linux, and to build/use it on non-Linux Platforms, you will need to use some kind of virtualization. The repo provides a Vagrantfile to do the required VM setup using Vagrant, which can be installed from [here](https://www.vagrantup.com/docs/installation).
+As explained before, youki only support Linux, and to build/use it on non-Linux Platforms, you will need to use some kind of virtualization. The repo provides Vagrant environments to do the required VM setup using Vagrant, which can be installed from [here](https://www.vagrantup.com/docs/installation).
+
+The recommended standard environments are `Vagrantfile.cgroups-v1` and `Vagrantfile.cgroups-v2`. The cgroups v2 environment also installs Podman and containerd build dependencies. Both mount the repository checkout at `/vagrant/youki` inside the VM and use the `bento/ubuntu-24.04` box with the VirtualBox provider.
 
 Once installed and setup, you can run vagrant commands in the cloned directory to run youki inside the VM created by vagrant :
 
 ```console
 # in the youki directory
 
-# for rootless mode, which is default
-vagrant up default
-vagrant ssh default
+# cgroups v1 environment
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v1 vagrant up cgroups-v1
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v1 vagrant ssh cgroups-v1
 
-# or if you want to develop in rootful mode
-vagrant up rootful
-vagrant ssh rootful
+# cgroups v2 environment (includes Podman and containerd dependencies)
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v2 vagrant up cgroups-v2
+VAGRANT_VAGRANTFILE=Vagrantfile.cgroups-v2 vagrant ssh cgroups-v2
 
 # in virtual machine
-cd youki
+cd /vagrant/youki
 just youki-dev # or youki-release
 ```
+
+The cgroups v1 environment applies `systemd.unified_cgroup_hierarchy=0` and `systemd.legacy_systemd_cgroup_controller=1`, then reboots the VM during provisioning so the setting takes effect. You can verify the active setup with `youki info` or `stat -fc %T /sys/fs/cgroup`.
+
+The repository root `Vagrantfile` still provides the older `default`, `rootful`, `containerd2youki`, and `podmane2e` machines. `just containerd-test` uses `containerd2youki`.
