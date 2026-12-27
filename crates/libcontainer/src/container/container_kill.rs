@@ -41,7 +41,13 @@ impl Container {
                 return Err(LibcontainerError::IncorrectStatus(self.status()));
             }
         }
-        self.set_status(ContainerStatus::Stopped).save()?;
+        // At this point the signal is delivered. Loading a container works
+        // out its status from the container process each time, so failing to
+        // save the state (the state directory may be full, for instance) is
+        // no reason to report the kill itself as failed.
+        if let Err(err) = self.set_status(ContainerStatus::Stopped).save() {
+            tracing::warn!(?err, id = ?self.id(), "failed to save container status");
+        }
         Ok(())
     }
 

@@ -166,27 +166,65 @@ impl State {
         }
     }
 
+    /// Stores the state in the state file of `container_root`.
+    ///
+    /// The new state first goes into a temporary file next to the state file,
+    /// and that file is then renamed onto the state file. A rename within one
+    /// directory swaps the file completely or does nothing, so when a save
+    /// fails (for instance with ENOSPC, because the file system holding the
+    /// state directory has no room left) the state saved before is still
+    /// there. Were the state file truncated and rewritten in place, such a
+    /// failure would leave it empty, and a container whose state does not
+    /// load cannot be killed or deleted any more.
     #[instrument(level = "trace")]
     pub fn save(&self, container_root: &Path) -> Result<()> {
         let state_file_path = Self::file_path(container_root);
+        let tmp_file_path = container_root.join(format!(
+            "{}.{:08x}.tmp",
+            Self::STATE_FILE_PATH,
+            fastrand::u32(..)
+        ));
+
+        // Create the temporary file first. If this fails (for instance
+        // because a file of that name already exists) nothing of ours was
+        // created, so the cleanup below must not run and remove a temporary
+        // file that another concurrent save owns.
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .append(false)
-            .create(true)
-            .truncate(true)
-            .open(&state_file_path)
+            .create_new(true)
+            .open(&tmp_file_path)
             .map_err(|err| {
                 tracing::error!(
-                    state_file_path = ?state_file_path,
+                    tmp_file_path = ?tmp_file_path,
                     err = %err,
-                    "failed to open container state file",
+                    "failed to create container state file",
                 );
                 StateError::OpenStateFile {
-                    state_file_path: state_file_path.to_owned(),
+                    state_file_path: tmp_file_path.to_owned(),
                     source: err,
                 }
             })?;
+
+        self.write_and_rename(file, &tmp_file_path, &state_file_path)
+            .inspect_err(|_| {
+                // We created the temporary file, so it is the only thing to
+                // drop: the rename either did not run or failed, leaving the
+                // previous state file untouched. The error to report is the
+                // first one.
+                let _ = fs::remove_file(&tmp_file_path);
+            })
+    }
+
+    /// Writes the state into the freshly created temporary file `file` and
+    /// renames it over `state_file_path` after a checked flush.
+    fn write_and_rename(
+        &self,
+        file: fs::File,
+        tmp_file_path: &Path,
+        state_file_path: &Path,
+    ) -> Result<()> {
         let mut writer = BufWriter::new(file);
         serde_json::to_writer(&mut writer, self).map_err(|err| {
             tracing::error!(
@@ -204,6 +242,18 @@ impl State {
                 ?state_file_path,
                 %err,
                 "failed to write container state file",
+            );
+            StateError::WriteStateFile {
+                state_file_path: state_file_path.to_owned(),
+                source: err,
+            }
+        })?;
+        fs::rename(tmp_file_path, state_file_path).map_err(|err| {
+            tracing::error!(
+                ?tmp_file_path,
+                ?state_file_path,
+                %err,
+                "failed to replace container state file",
             );
             StateError::WriteStateFile {
                 state_file_path: state_file_path.to_owned(),
@@ -389,5 +439,42 @@ mod tests {
         assert!(!cstatus.can_pause());
         assert!(cstatus.can_resume());
         assert!(cstatus.can_update());
+    }
+
+    #[test]
+    fn test_save_replaces_state_file() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut state = State::new("id", ContainerStatus::Created, Some(1), "/bundle".into());
+        state.save(tmp.path())?;
+        state.status = ContainerStatus::Running;
+        state.save(tmp.path())?;
+
+        assert_eq!(State::load(tmp.path())?.status, ContainerStatus::Running);
+        // the state file is the only entry, the temporary file is gone
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_save_keeps_previous_state() -> anyhow::Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir()?;
+        let mut state = State::new("id", ContainerStatus::Running, Some(1), "/bundle".into());
+        state.save(tmp.path())?;
+
+        // serde refuses to serialize a path that is not valid UTF-8, which
+        // makes this save fail part way through writing the state.
+        state.status = ContainerStatus::Stopped;
+        state.bundle = PathBuf::from(OsStr::from_bytes(b"/bundle\xff"));
+        assert!(state.save(tmp.path()).is_err());
+
+        let saved = State::load(tmp.path())?;
+        assert_eq!(saved.status, ContainerStatus::Running);
+        assert_eq!(saved.bundle, PathBuf::from("/bundle"));
+        // the state file is the only entry, the temporary file is gone
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        Ok(())
     }
 }
