@@ -133,7 +133,7 @@ exec.bats: runc exec check default home
 [skip]hooks.bats: runc run [startContainer hook should inherit process environment]
 hooks.bats: runc run [hook's argv is preserved]
 [skip]hooks_so.bats: runc run (hooks library tests)
-[skip]host-mntns.bats: runc run [host mount ns] must not change host mounts propagation
+host-mntns.bats: runc run [host mount ns] must not change host mounts propagation
 host-mntns.bats: runc run [host mount ns + hooks]
 [skip]idmap.bats: Check mount source fds are cleaned up with idmapped mounts [userns]
 [skip]idmap.bats: simple idmap mount [userns]
