@@ -54,8 +54,8 @@ vergen-gitcl = "10.1.0"
 wasmedge-sdk = { version = "0.14.0", default-features = false }
 wasmer = "7.0.1"
 wasmer-wasix = "0.702.1"
-wasmtime = "51.0.0"
-wasmtime-wasi = { version = "51.0.0", default-features = false }
+wasmtime = "52.0.1"
+wasmtime-wasi = { version = "52.0.1", default-features = false }
 which = "8.0.3"
 
 [profile.release]
