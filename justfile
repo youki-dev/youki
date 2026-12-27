@@ -109,10 +109,22 @@ kind-cluster: bin-kind
 
 # run youki with kind
 test-kind: kind-cluster
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} wait deployment nginx-deployment --for condition=Available=True --timeout=90s
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} get pods -o wide
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    #!/usr/bin/env bash
+    set -euo pipefail
+    context=kind-{{ KIND_CLUSTER_NAME }}
+    dump_diagnostics() {
+        echo "::group::nginx-deployment diagnostics"
+        kubectl --context="$context" describe deployment nginx-deployment || true
+        kubectl --context="$context" describe pods --selector app=nginx || true
+        kubectl --context="$context" get events --sort-by=.lastTimestamp || true
+        kubectl --context="$context" logs --selector app=nginx --all-containers --prefix --tail=-1 || true
+        echo "::endgroup::"
+    }
+    trap dump_diagnostics ERR
+    kubectl --context="$context" apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    kubectl --context="$context" wait deployment nginx-deployment --for condition=Available=True --timeout=90s
+    kubectl --context="$context" get pods -o wide
+    kubectl --context="$context" delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
 
 [private]
 kind-cluster-systemd-cgroup: bin-kind
@@ -126,10 +138,22 @@ kind-cluster-systemd-cgroup: bin-kind
 
 # run youki with kind and systemd cgroup enabled (regression test for dbus socket path)
 test-kind-systemd-cgroup: kind-cluster-systemd-cgroup
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} wait deployment nginx-deployment --for condition=Available=True --timeout=90s
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} get pods -o wide
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    #!/usr/bin/env bash
+    set -euo pipefail
+    context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }}
+    dump_diagnostics() {
+        echo "::group::nginx-deployment diagnostics"
+        kubectl --context="$context" describe deployment nginx-deployment || true
+        kubectl --context="$context" describe pods --selector app=nginx || true
+        kubectl --context="$context" get events --sort-by=.lastTimestamp || true
+        kubectl --context="$context" logs --selector app=nginx --all-containers --prefix --tail=-1 || true
+        echo "::endgroup::"
+    }
+    trap dump_diagnostics ERR
+    kubectl --context="$context" apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    kubectl --context="$context" wait deployment nginx-deployment --for condition=Available=True --timeout=90s
+    kubectl --context="$context" get pods -o wide
+    kubectl --context="$context" delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
 
 # Bin
 
