@@ -366,12 +366,16 @@ fn container_state(container: &ContainerLifecycle) -> Result<State> {
 
 struct UsernsHolderContainer {
     container: ContainerLifecycle,
-    pid: i32,
 }
 
 impl UsernsHolderContainer {
-    fn userns_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/{}/ns/user", self.pid))
+    fn userns_path(&self) -> Result<PathBuf> {
+        let state =
+            container_state(&self.container).context("failed to get target userns state")?;
+        let pid = state
+            .pid
+            .context("target userns state did not include a pid")?;
+        Ok(PathBuf::from(format!("/proc/{pid}/ns/user")))
     }
 }
 
@@ -409,6 +413,8 @@ fn start_userns_holder_container() -> Result<UsernsHolderContainer> {
     )
     .context("failed to copy runtimetest into target userns bundle")?;
 
+    let holder = UsernsHolderContainer { container };
+    let container = &holder.container;
     require_passed(
         container.create(),
         "failed to create target userns container",
@@ -423,12 +429,7 @@ fn start_userns_holder_container() -> Result<UsernsHolderContainer> {
         "target userns container did not reach running state",
     )?;
 
-    let state = container_state(&container).context("failed to get target userns state")?;
-    let pid = state
-        .pid
-        .context("target userns state did not include a pid")?;
-
-    Ok(UsernsHolderContainer { container, pid })
+    Ok(holder)
 }
 
 fn run_single_file_idmapped_bind_case(case: &'static str, use_userns: bool) -> TestResult {
@@ -484,7 +485,8 @@ fn run_joined_userns_implied_idmap_case() -> TestResult {
         None,
     ));
     let target = test_result!(start_userns_holder_container());
-    let linux = test_result!(create_linux_config_joining_userns(target.userns_path()));
+    let userns_path = test_result!(target.userns_path());
+    let linux = test_result!(create_linux_config_joining_userns(userns_path));
     let spec = test_result!(create_idmap_spec_with_linux(
         vec![mount],
         "idmap_mount_idmap_flag_implied_mapping_userns_join_userns",
