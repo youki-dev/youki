@@ -1291,7 +1291,7 @@ pub fn validate_masked_paths(spec: &Spec) {
 }
 
 // The masked paths are symlinks, and the last argument of the process is the
-// file they point to, which must be masked too.
+// file or directory they point to, which must be masked too.
 pub fn validate_masked_paths_symlink(spec: &Spec) {
     validate_masked_paths(spec);
 
@@ -1304,6 +1304,17 @@ pub fn validate_masked_paths_symlink(spec: &Spec) {
         Ok(false) => { /* This is expected */ }
         Err(e) => {
             eprintln!("in masked paths, error in testing read access for path {target:?} : {e:?}")
+        }
+    }
+
+    // A directory is masked with a read-only tmpfs. A file is masked with /dev/null,
+    // which stays writable.
+    if target.is_dir() {
+        match test_dir_write_access(args.last().unwrap()) {
+            Err(e) if e.raw_os_error() == Some(libc::EROFS) => { /* This is expected */ }
+            res => eprintln!(
+                "in masked paths, expected writing to {target:?} to fail with EROFS, got {res:?}"
+            ),
         }
     }
 }
