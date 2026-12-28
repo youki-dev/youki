@@ -162,6 +162,10 @@ pub enum ErrInvalidSpec {
     NoUserNamespace,
     #[error("seccomp: {0} is only supported for the SCMP_ACT_ERRNO and SCMP_ACT_TRACE actions")]
     SeccompErrnoRet(String),
+    #[error(
+        "process.user.{0} {1} is invalid: 4294967295 ((uid_t)-1) can never name a user or group"
+    )]
+    InvalidUserId(&'static str, u32),
 }
 
 #[derive(Debug, thiserror::Error)]

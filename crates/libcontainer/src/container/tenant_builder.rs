@@ -420,6 +420,7 @@ impl TenantContainerBuilder {
             self.get_exec_process(spec)?
         };
         Validator::validate_selinux_label(process.selinux_label().as_deref())?;
+        Validator::validate_user(process.user())?;
 
         let container_pid = container.pid().ok_or(LibcontainerError::Other(
             "could not retrieve container init pid".into(),

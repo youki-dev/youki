@@ -5,7 +5,7 @@ use libc::IFNAMSIZ;
 use nix::sys::stat::stat;
 use oci_spec::runtime::{
     LinuxDeviceType, LinuxNamespaceType, LinuxResources, LinuxSchedulerPolicy, LinuxSeccompAction,
-    Spec,
+    Spec, User,
 };
 
 use crate::container::mount_validation::validate_idmapped_mounts;
@@ -23,6 +23,9 @@ impl Validator {
         Self::validate_spec_for_sysctl(spec)?;
         Self::validate_spec_for_scheduler(spec)?;
         Self::validate_spec_for_io_priority(spec)?;
+        if let Some(process) = spec.process() {
+            Self::validate_user(process.user())?;
+        }
         Self::validate_spec_for_intel_rdt(spec)?;
         Self::validate_spec_for_time_namespace(spec)?;
         Self::validate_spec_for_seccomp(spec)?;
@@ -418,6 +421,21 @@ impl Validator {
         Ok(())
     }
 
+    /// Rejects a uid or gid of 4294967295, i.e. (uid_t)-1 / (gid_t)-1, which
+    /// setresuid(2) / setresgid(2) read as "leave the id unchanged" while
+    /// reporting success, so it can never name a real user or group. Shared by
+    /// spec validation (create, run) and the exec path, whose --user / --process
+    /// ids are applied after the validator runs; set_id is the common backstop.
+    pub(crate) fn validate_user(user: &User) -> Result<(), ErrInvalidSpec> {
+        if user.uid() == u32::MAX {
+            return Err(ErrInvalidSpec::InvalidUserId("uid", user.uid()));
+        }
+        if user.gid() == u32::MAX {
+            return Err(ErrInvalidSpec::InvalidUserId("gid", user.gid()));
+        }
+        Ok(())
+    }
+
     fn validate_spec_for_intel_rdt(spec: &Spec) -> Result<(), ErrInvalidSpec> {
         if let Some(linux) = spec.linux() {
             if let Some(intel_rdt) = linux.intel_rdt() {
@@ -519,6 +537,7 @@ mod tests {
         IOPriorityClass, LinuxBuilder, LinuxDeviceCgroupBuilder, LinuxIOPriorityBuilder,
         LinuxIdMappingBuilder, LinuxIntelRdtBuilder, LinuxNamespaceBuilder, LinuxNetDevice,
         LinuxSeccompBuilder, LinuxSyscallBuilder, ProcessBuilder, SchedulerBuilder, SpecBuilder,
+        UserBuilder,
     };
     use serial_test::serial;
 
@@ -1095,6 +1114,23 @@ mod tests {
             .build()
             .unwrap();
         assert!(Validator::validate_spec_for_io_priority(&valid_spec_edge).is_ok());
+    }
+
+    #[test]
+    fn test_validate_user() {
+        let user = |uid: u32, gid: u32| UserBuilder::default().uid(uid).gid(gid).build().unwrap();
+
+        assert!(Validator::validate_user(&user(0, 0)).is_ok());
+        assert!(Validator::validate_user(&user(1000, 1000)).is_ok());
+
+        assert!(matches!(
+            Validator::validate_user(&user(u32::MAX, 0)).unwrap_err(),
+            ErrInvalidSpec::InvalidUserId("uid", v) if v == u32::MAX
+        ));
+        assert!(matches!(
+            Validator::validate_user(&user(0, u32::MAX)).unwrap_err(),
+            ErrInvalidSpec::InvalidUserId("gid", v) if v == u32::MAX
+        ));
     }
 
     #[test]
