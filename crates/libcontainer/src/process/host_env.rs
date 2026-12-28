@@ -7,8 +7,12 @@
 
 use std::ffi::CStr;
 
-use procfs::process::Process;
-use procfs::{ProcError, ProcResult};
+use pathrs::flags::OpenFlags;
+use pathrs::procfs::{ProcfsBase, ProcfsHandle};
+use procfs::process::Stat;
+use procfs::{FromRead, ProcError};
+
+use super::container_intermediate_process::IntermediateProcessError;
 
 /// The host environment, copied off the initial stack.
 ///
@@ -25,22 +29,26 @@ pub struct MovedEnv {
 /// # Safety
 ///
 /// The process has to be single threaded and must not share its memory with another one.
-pub unsafe fn move_to_heap() -> ProcResult<MovedEnv> {
+pub unsafe fn move_to_heap() -> Result<MovedEnv, IntermediateProcessError> {
     // The libc crate only declares `environ` for glibc.
     unsafe extern "C" {
         static mut environ: *mut *mut libc::c_char;
     }
 
-    let stat = Process::myself()?.stat()?;
+    // The range is written to below, so it has to come from the real procfs.
+    let stat = Stat::from_read(ProcfsHandle::new()?.open(
+        ProcfsBase::ProcSelf,
+        "stat",
+        OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
+    )?)?;
     let (Some(start), Some(end)) = (stat.env_start, stat.env_end) else {
         return Err(ProcError::Other(
             "no env range in /proc/self/stat (kernel older than 3.5)".into(),
-        ));
+        )
+        .into());
     };
     if start == 0 || end < start {
-        return Err(ProcError::Other(
-            "invalid env range in /proc/self/stat".into(),
-        ));
+        return Err(ProcError::Other("invalid env range in /proc/self/stat".into()).into());
     }
 
     unsafe {
@@ -99,6 +107,10 @@ impl MovedEnv {
 mod tests {
     use std::ffi::CStr;
 
+    use nix::mount::{MsFlags, mount};
+    use nix::sched::{CloneFlags, unshare};
+    use nix::unistd::{getegid, geteuid};
+
     use super::*;
     use crate::test_utils::test_in_child_process;
 
@@ -144,6 +156,47 @@ mod tests {
             assert!(
                 path_copy.iter().all(|b| *b == 0),
                 "PATH copy was still readable"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The range from `/proc/self/stat` is written to, so it must not come from a fake `/proc`.
+    #[test]
+    fn test_fake_proc_cannot_choose_what_is_erased() {
+        test_in_child_process(|| {
+            // Everything but the range is real: env_start and env_end are fields 50 and 51, and
+            // the fields after the name start with the third.
+            let canary = [1u8; 64];
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let (name, fields) = stat.rsplit_once(") ").unwrap();
+            let mut fields: Vec<String> = fields.split_whitespace().map(String::from).collect();
+            fields[47] = (canary.as_ptr() as usize).to_string();
+            fields[48] = (canary.as_ptr() as usize + canary.len()).to_string();
+
+            let (uid, gid) = (geteuid(), getegid());
+            unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS).unwrap();
+            std::fs::write("/proc/self/setgroups", "deny").unwrap();
+            std::fs::write("/proc/self/uid_map", format!("0 {uid} 1")).unwrap();
+            std::fs::write("/proc/self/gid_map", format!("0 {gid} 1")).unwrap();
+            mount(
+                None::<&str>,
+                "/proc",
+                Some("tmpfs"),
+                MsFlags::empty(),
+                None::<&str>,
+            )
+            .unwrap();
+            std::fs::create_dir("/proc/1").unwrap();
+            std::os::unix::fs::symlink("1", "/proc/self").unwrap();
+            std::fs::write("/proc/self/stat", format!("{name}) {}", fields.join(" "))).unwrap();
+
+            // Failing is fine, and so is finding the real range.
+            let _ = unsafe { move_to_heap() };
+            assert!(
+                std::hint::black_box(&canary).iter().all(|b| *b == 1),
+                "erased the range of the fake /proc"
             );
             Ok(())
         })

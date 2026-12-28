@@ -28,6 +28,8 @@ pub enum IntermediateProcessError {
     Cgroup(String),
     #[error(transparent)]
     Procfs(#[from] procfs::ProcError),
+    #[error(transparent)]
+    Pathrs(#[from] pathrs::error::Error),
     #[error("exec notify failed")]
     ExecNotify(#[source] nix::Error),
     #[error(transparent)]
