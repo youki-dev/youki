@@ -24,6 +24,7 @@ use super::Result;
 use super::context::InitContext;
 use super::error::InitProcessError;
 use crate::config::PersonalityDomain;
+use crate::container::{Container, ContainerStatus, State};
 use crate::error::MissingSpecError;
 use crate::namespaces::Namespaces;
 use crate::network::address::AddressClient;
@@ -117,7 +118,7 @@ pub fn container_init_process(
                 hooks.create_container().as_ref(),
                 ctx.container.map(|c| &c.state),
                 None,
-                None,
+                Some(unistd::getpid()),
                 None,
             )
             .map_err(|err| {
@@ -496,15 +497,16 @@ pub fn container_init_process(
         err
     })?;
 
-    // start_container hook needs to be called after the namespace setup, but
-    // before pivot_root is called. This runs in the container namespaces.
+    // start_container hook needs to be called after the container is created
+    // and start has been signalled, before exec. This runs in the container namespaces.
     if matches!(args.container_type, ContainerType::InitContainer) {
         if let Some(hooks) = ctx.hooks {
+            let hook_state = hook_state_with_status(ctx.container, ContainerStatus::Created);
             hooks::run_hooks(
                 hooks.start_container().as_ref(),
-                ctx.container.map(|c| &c.state),
+                hook_state.as_ref(),
                 None,
-                None,
+                Some(unistd::getpid()),
                 Some(&start_container_env),
             )
             .map_err(|err| {
@@ -528,6 +530,14 @@ pub fn container_init_process(
     // example, the default executor is expected to call `exec` and replace the
     // current process.
     unreachable!("the executor should not return if it is successful.");
+}
+
+fn hook_state_with_status(container: Option<&Container>, status: ContainerStatus) -> Option<State> {
+    container.map(|c| {
+        let mut state = c.state.clone();
+        state.status = status;
+        state
+    })
 }
 
 fn sysctl(kernel_params: &HashMap<String, String>) -> Result<()> {
@@ -1745,5 +1755,19 @@ mod tests {
 
         set_home_from_path(&mut envs, &invalid_path);
         assert_eq!(envs.get("HOME"), None);
+    }
+
+    #[test]
+    fn test_hook_state_with_status_preserves_original_container() {
+        assert!(hook_state_with_status(None, ContainerStatus::Created).is_none());
+
+        let container = Container::default();
+        assert_eq!(container.status(), ContainerStatus::Creating);
+        assert_eq!(container.state.pid, None);
+
+        let hook_state = hook_state_with_status(Some(&container), ContainerStatus::Created)
+            .expect("expected cloned hook state");
+        assert_eq!(hook_state.status, ContainerStatus::Created);
+        assert_eq!(container.status(), ContainerStatus::Creating);
     }
 }
