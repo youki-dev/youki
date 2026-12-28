@@ -81,6 +81,13 @@ pub fn container_init_process(
 
     apply_rest_namespaces(&ctx.ns, ctx.spec, ctx.syscall.as_ref())?;
 
+    // Cache the namespace-local init PID before seccomp is installed so
+    // createContainer and startContainer hooks avoid issuing getpid(2) after
+    // a restrictive seccomp profile is active.
+    let container_init_pid = matches!(args.container_type, ContainerType::InitContainer)
+        .then(|| ctx.hooks.map(|_| unistd::getpid()))
+        .flatten();
+
     if let Some(true) = ctx.process.no_new_privileges() {
         prctl::set_no_new_privileges(true).map_err(|errno| {
             let err = nix::errno::Errno::from_raw(errno);
@@ -118,7 +125,7 @@ pub fn container_init_process(
                 hooks.create_container().as_ref(),
                 ctx.container.map(|c| &c.state),
                 None,
-                Some(unistd::getpid()),
+                container_init_pid,
                 None,
             )
             .map_err(|err| {
@@ -506,7 +513,7 @@ pub fn container_init_process(
                 hooks.start_container().as_ref(),
                 hook_state.as_ref(),
                 None,
-                Some(unistd::getpid()),
+                container_init_pid,
                 Some(&start_container_env),
             )
             .map_err(|err| {
