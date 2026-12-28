@@ -4,8 +4,8 @@ use std::path::Path;
 use libc::IFNAMSIZ;
 use nix::sys::stat::stat;
 use oci_spec::runtime::{
-    LinuxDeviceType, LinuxNamespaceType, LinuxResources, LinuxSchedulerPolicy, LinuxSeccompAction,
-    Process, Spec, User,
+    LinuxDeviceType, LinuxIOPriority, LinuxNamespaceType, LinuxResources, LinuxSchedulerPolicy,
+    LinuxSeccompAction, Process, Scheduler, Spec, User,
 };
 
 use crate::container::mount_validation::validate_idmapped_mounts;
@@ -21,22 +21,12 @@ impl Validator {
         Self::validate_spec_for_uts_namespace(spec)?;
         Self::validate_spec_for_mnt_namespace(spec)?;
         Self::validate_spec_for_sysctl(spec)?;
-        Self::validate_spec_for_scheduler(spec)?;
-        Self::validate_spec_for_io_priority(spec)?;
         if let Some(process) = spec.process() {
-            Self::validate_user(process.user())?;
+            Self::validate_process(process)?;
         }
         Self::validate_spec_for_intel_rdt(spec)?;
         Self::validate_spec_for_time_namespace(spec)?;
         Self::validate_spec_for_seccomp(spec)?;
-        Self::validate_selinux_label(
-            spec.process()
-                .as_ref()
-                .and_then(|p| p.selinux_label().as_deref()),
-        )?;
-        if let Some(process) = spec.process() {
-            Self::validate_process_cwd(process)?;
-        }
         if let Some(resources) = spec.linux().as_ref().and_then(|l| l.resources().as_ref()) {
             Self::validate_resources(resources)?;
         }
@@ -80,15 +70,26 @@ impl Validator {
         true
     }
 
+    /// Validates process-level fields shared by spec validation (`create`, `run`)
+    /// and the `exec` path (including `--process` files).
+    pub(crate) fn validate_process(process: &Process) -> Result<(), ErrInvalidSpec> {
+        Self::validate_process_cwd(process)?;
+        Self::validate_scheduler(process.scheduler().as_ref())?;
+        Self::validate_io_priority(process.io_priority().as_ref())?;
+        Self::validate_user(process.user())?;
+        Self::validate_selinux_label(process.selinux_label().as_deref())?;
+        Ok(())
+    }
+
     /// A process label on a host without SELinux is an error, as in runc's validateProcessSpec.
-    pub(crate) fn validate_selinux_label(label: Option<&str>) -> Result<(), ErrInvalidSpec> {
+    fn validate_selinux_label(label: Option<&str>) -> Result<(), ErrInvalidSpec> {
         if label.is_some_and(|l| !l.is_empty()) && !selinux::is_enabled() {
             return Err(SelinuxError::NotEnabled.into());
         }
         Ok(())
     }
 
-    pub(crate) fn validate_process_cwd(process: &Process) -> Result<(), ErrInvalidSpec> {
+    fn validate_process_cwd(process: &Process) -> Result<(), ErrInvalidSpec> {
         if !process.cwd().is_absolute() {
             return Err(ErrInvalidSpec::ProcessCwdNotAbsolute);
         }
@@ -369,62 +370,71 @@ impl Validator {
         Ok(())
     }
 
+    #[cfg(test)]
     fn validate_spec_for_scheduler(spec: &Spec) -> Result<(), ErrInvalidSpec> {
+        Self::validate_scheduler(spec.process().as_ref().and_then(|p| p.scheduler().as_ref()))
+    }
+
+    fn validate_scheduler(scheduler: Option<&Scheduler>) -> Result<(), ErrInvalidSpec> {
         // https://man7.org/linux/man-pages/man2/sched_setattr.2.html#top_of_page
-        if let Some(process) = spec.process() {
-            if let Some(scheduler) = process.scheduler() {
-                let policy = scheduler.policy();
+        if let Some(scheduler) = scheduler {
+            let policy = scheduler.policy();
 
-                if *policy == LinuxSchedulerPolicy::SchedOther
-                    || *policy == LinuxSchedulerPolicy::SchedBatch
+            if *policy == LinuxSchedulerPolicy::SchedOther
+                || *policy == LinuxSchedulerPolicy::SchedBatch
+            {
+                if let Some(nice) = scheduler.nice() {
+                    if !(-20..=19).contains(nice) {
+                        return Err(ErrInvalidSpec::Scheduler(format!(
+                            "invalid scheduler.nice: '{}', must be within -20 to 19",
+                            nice
+                        )));
+                    }
+                }
+            }
+
+            if let Some(priority) = scheduler.priority() {
+                if *priority != 0
+                    && *policy != LinuxSchedulerPolicy::SchedFifo
+                    && *policy != LinuxSchedulerPolicy::SchedRr
                 {
-                    if let Some(nice) = scheduler.nice() {
-                        if !(-20..=19).contains(nice) {
-                            return Err(ErrInvalidSpec::Scheduler(format!(
-                                "invalid scheduler.nice: '{}', must be within -20 to 19",
-                                nice
-                            )));
-                        }
-                    }
+                    return Err(ErrInvalidSpec::Scheduler(
+                        "scheduler.priority can only be specified for SchedFIFO or SchedRR policy"
+                            .to_string(),
+                    ));
                 }
+            }
 
-                if let Some(priority) = scheduler.priority() {
-                    if *priority != 0
-                        && *policy != LinuxSchedulerPolicy::SchedFifo
-                        && *policy != LinuxSchedulerPolicy::SchedRr
-                    {
-                        return Err(ErrInvalidSpec::Scheduler(
-                                "scheduler.priority can only be specified for SchedFIFO or SchedRR policy".to_string(),
-                            ));
-                    }
-                }
-
-                if *policy != LinuxSchedulerPolicy::SchedDeadline
-                    && (scheduler.runtime().is_some_and(|r| r != 0)
-                        || scheduler.deadline().is_some_and(|d| d != 0)
-                        || scheduler.period().is_some_and(|p| p != 0))
-                {
-                    {
-                        return Err(ErrInvalidSpec::Scheduler(
-                            "scheduler runtime/deadline/period can only be specified for SchedDeadline policy"
-                                .to_string(),
-                        ));
-                    }
-                }
+            if *policy != LinuxSchedulerPolicy::SchedDeadline
+                && (scheduler.runtime().is_some_and(|r| r != 0)
+                    || scheduler.deadline().is_some_and(|d| d != 0)
+                    || scheduler.period().is_some_and(|p| p != 0))
+            {
+                return Err(ErrInvalidSpec::Scheduler(
+                    "scheduler runtime/deadline/period can only be specified for SchedDeadline policy"
+                        .to_string(),
+                ));
             }
         }
 
         Ok(())
     }
 
+    #[cfg(test)]
     fn validate_spec_for_io_priority(spec: &Spec) -> Result<(), ErrInvalidSpec> {
-        if let Some(process) = spec.process() {
-            if let Some(io_priority) = process.io_priority() {
-                let priority = io_priority.priority();
+        Self::validate_io_priority(
+            spec.process()
+                .as_ref()
+                .and_then(|p| p.io_priority().as_ref()),
+        )
+    }
 
-                if !(0..=7).contains(&priority) {
-                    return Err(ErrInvalidSpec::IoPriority);
-                }
+    fn validate_io_priority(io_priority: Option<&LinuxIOPriority>) -> Result<(), ErrInvalidSpec> {
+        if let Some(io_priority) = io_priority {
+            let priority = io_priority.priority();
+
+            if !(0..=7).contains(&priority) {
+                return Err(ErrInvalidSpec::IoPriority);
             }
         }
 
@@ -436,7 +446,7 @@ impl Validator {
     /// reporting success, so it can never name a real user or group. Shared by
     /// spec validation (create, run) and the exec path, whose --user / --process
     /// ids are applied after the validator runs; set_id is the common backstop.
-    pub(crate) fn validate_user(user: &User) -> Result<(), ErrInvalidSpec> {
+    fn validate_user(user: &User) -> Result<(), ErrInvalidSpec> {
         if user.uid() == u32::MAX {
             return Err(ErrInvalidSpec::InvalidUserId("uid", user.uid()));
         }
@@ -1626,5 +1636,56 @@ mod tests {
                 "expected a relative cwd to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_process() {
+        let valid = ProcessBuilder::default().build().unwrap();
+        assert!(Validator::validate_process(&valid).is_ok());
+
+        let bad_cwd = ProcessBuilder::default().cwd("tmp").build().unwrap();
+        assert!(matches!(
+            Validator::validate_process(&bad_cwd),
+            Err(ErrInvalidSpec::ProcessCwdNotAbsolute)
+        ));
+
+        let bad_scheduler = ProcessBuilder::default()
+            .scheduler(
+                SchedulerBuilder::default()
+                    .policy(LinuxSchedulerPolicy::SchedOther)
+                    .nice(20)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(matches!(
+            Validator::validate_process(&bad_scheduler),
+            Err(ErrInvalidSpec::Scheduler(_))
+        ));
+
+        let bad_io_priority = ProcessBuilder::default()
+            .io_priority(
+                LinuxIOPriorityBuilder::default()
+                    .class(IOPriorityClass::IoprioClassBe)
+                    .priority(8)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(matches!(
+            Validator::validate_process(&bad_io_priority),
+            Err(ErrInvalidSpec::IoPriority)
+        ));
+
+        let bad_user = ProcessBuilder::default()
+            .user(UserBuilder::default().uid(u32::MAX).build().unwrap())
+            .build()
+            .unwrap();
+        assert!(matches!(
+            Validator::validate_process(&bad_user),
+            Err(ErrInvalidSpec::InvalidUserId("uid", u32::MAX))
+        ));
     }
 }

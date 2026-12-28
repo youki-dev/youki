@@ -419,9 +419,7 @@ impl TenantContainerBuilder {
         } else {
             self.get_exec_process(spec)?
         };
-        Validator::validate_selinux_label(process.selinux_label().as_deref())?;
-        Validator::validate_user(process.user())?;
-        Validator::validate_process_cwd(&process)?;
+        Validator::validate_process(&process)?;
 
         let container_pid = container.pid().ok_or(LibcontainerError::Other(
             "could not retrieve container init pid".into(),
@@ -1119,6 +1117,72 @@ mod tests {
                 .get_process(&path, &spec)?;
             assert_eq!(process.selinux_label().as_deref(), Some(want));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn adapt_spec_for_tenant_validates_process_file() -> Result<(), Box<dyn std::error::Error>> {
+        use oci_spec::runtime::{
+            IOPriorityClass, LinuxIOPriorityBuilder, LinuxSchedulerPolicy, SchedulerBuilder,
+            UserBuilder,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("process.json");
+        let container = Container::default();
+
+        let bad_scheduler = ProcessBuilder::default()
+            .scheduler(
+                SchedulerBuilder::default()
+                    .policy(LinuxSchedulerPolicy::SchedOther)
+                    .nice(20)
+                    .build()?,
+            )
+            .build()?;
+        std::fs::write(&path, serde_json::to_vec(&bad_scheduler)?)?;
+        let mut spec = spec_with_process();
+        let err = exec_builder()
+            .with_process(Some(&path))
+            .adapt_spec_for_tenant(&mut spec, &container)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LibcontainerError::InvalidSpec(ErrInvalidSpec::Scheduler(_))
+        ));
+
+        let bad_io_priority = ProcessBuilder::default()
+            .io_priority(
+                LinuxIOPriorityBuilder::default()
+                    .class(IOPriorityClass::IoprioClassBe)
+                    .priority(8)
+                    .build()?,
+            )
+            .build()?;
+        std::fs::write(&path, serde_json::to_vec(&bad_io_priority)?)?;
+        let mut spec = spec_with_process();
+        let err = exec_builder()
+            .with_process(Some(&path))
+            .adapt_spec_for_tenant(&mut spec, &container)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LibcontainerError::InvalidSpec(ErrInvalidSpec::IoPriority)
+        ));
+
+        let bad_user = ProcessBuilder::default()
+            .user(UserBuilder::default().uid(u32::MAX).build()?)
+            .build()?;
+        std::fs::write(&path, serde_json::to_vec(&bad_user)?)?;
+        let mut spec = spec_with_process();
+        let err = exec_builder()
+            .with_process(Some(&path))
+            .adapt_spec_for_tenant(&mut spec, &container)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LibcontainerError::InvalidSpec(ErrInvalidSpec::InvalidUserId("uid", u32::MAX))
+        ));
+
         Ok(())
     }
 }
