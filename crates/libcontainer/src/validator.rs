@@ -5,7 +5,7 @@ use libc::IFNAMSIZ;
 use nix::sys::stat::stat;
 use oci_spec::runtime::{
     LinuxDeviceType, LinuxNamespaceType, LinuxResources, LinuxSchedulerPolicy, LinuxSeccompAction,
-    Spec, User,
+    Process, Spec, User,
 };
 
 use crate::container::mount_validation::validate_idmapped_mounts;
@@ -34,10 +34,8 @@ impl Validator {
                 .as_ref()
                 .and_then(|p| p.selinux_label().as_deref()),
         )?;
-        if let Some(process) = spec.process()
-            && !process.cwd().is_absolute()
-        {
-            return Err(ErrInvalidSpec::ProcessCwdNotAbsolute);
+        if let Some(process) = spec.process() {
+            Self::validate_process_cwd(process)?;
         }
         if let Some(resources) = spec.linux().as_ref().and_then(|l| l.resources().as_ref()) {
             Self::validate_resources(resources)?;
@@ -86,6 +84,13 @@ impl Validator {
     pub(crate) fn validate_selinux_label(label: Option<&str>) -> Result<(), ErrInvalidSpec> {
         if label.is_some_and(|l| !l.is_empty()) && !selinux::is_enabled() {
             return Err(SelinuxError::NotEnabled.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_process_cwd(process: &Process) -> Result<(), ErrInvalidSpec> {
+        if !process.cwd().is_absolute() {
+            return Err(ErrInvalidSpec::ProcessCwdNotAbsolute);
         }
         Ok(())
     }
