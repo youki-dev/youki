@@ -1997,7 +1997,10 @@ fn validate_idmap_case(case: &str) -> Result<()> {
             Err(err) if err.raw_os_error() == Some(libc::EOVERFLOW) => Ok(()),
             Err(err) => Err(err.into()),
         },
-        "idmap_mount_with_propagation_flag_userns" => expect_mount_shared("/tmp/mount-1"),
+        "idmap_mount_with_propagation_flag_userns" => {
+            expect_mount_shared("/tmp/mount-1")?;
+            expect_ids("/tmp/mount-1/foo.txt", 0, 0)
+        }
         "idmap_mount_with_bind_mount_userns" => {
             let (overflow_uid, overflow_gid) = overflow_ids()?;
             expect_ids("/tmp/mount-1/foo.txt", 0, 0)?;
