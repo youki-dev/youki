@@ -1075,7 +1075,13 @@ pub fn validate_process_user(spec: &Spec) {
         eprintln!("error due to gid want {}, got {}", expected_gid, gid)
     }
 
-    if let Err(e) = validate_additional_gids(process.user().additional_gids().as_ref().unwrap()) {
+    if let Err(e) = validate_additional_gids(
+        process
+            .user()
+            .additional_gids()
+            .as_deref()
+            .unwrap_or_default(),
+    ) {
         eprintln!("error additional gids {e}");
     }
 
@@ -1088,7 +1094,7 @@ pub fn validate_process_user(spec: &Spec) {
 }
 
 // validate_additional_gids function is used to validate additional groups of user
-fn validate_additional_gids(expected_gids: &Vec<u32>) -> Result<()> {
+fn validate_additional_gids(expected_gids: &[u32]) -> Result<()> {
     let current_gids = getgroups().unwrap();
 
     if expected_gids.len() != current_gids.len() {
