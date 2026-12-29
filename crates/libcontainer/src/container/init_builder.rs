@@ -118,7 +118,7 @@ impl InitContainerBuilder {
 
         let mut config =
             YoukiConfig::from_spec_with_cgroup_manager(&spec, container.id(), use_systemd)?;
-        // the systemd manager does not take the fallback, see
+        // only the cgroupfs v2 manager takes the fallback, see
         // AnyCgroupManager::with_permission_fallback
         config.cgroup_permission_fallback = !use_systemd && {
             let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
@@ -128,6 +128,9 @@ impl InitContainerBuilder {
                 rootless,
                 linux.cgroups_path().is_some(),
                 linux.resources().as_ref(),
+            ) && matches!(
+                libcgroups::common::get_cgroup_setup()?,
+                libcgroups::common::CgroupSetup::Unified
             )
         };
         config.save(&container_dir).map_err(|err| {

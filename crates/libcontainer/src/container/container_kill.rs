@@ -84,7 +84,10 @@ impl Container {
                 self.kill_one_process(signal)
             }
             Ok(_) => Ok(()),
-            Err(err) if fallback => {
+            // only an error reading the cgroup; a failed kill(2) is returned
+            Err(
+                err @ (LibcontainerError::CgroupManager(_) | LibcontainerError::CgroupCreate(_)),
+            ) if fallback => {
                 tracing::warn!(id = ?self.id(), ?err, "failed to kill all processes, possibly due to lack of cgroup");
                 if init.is_none() {
                     return Err(LibcontainerError::IncorrectStatus(self.status()));
