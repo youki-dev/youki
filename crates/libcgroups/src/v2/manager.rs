@@ -101,7 +101,9 @@ impl Manager {
     ///
     /// By default, [libcontainer] assumes full ownership of cgroups.
     /// In rootless setups such as container-in-container, the cgroup
-    /// hierarchy is often read-only, so permission errors are non-fatal.
+    /// hierarchy is often read-only, so a permission error while creating
+    /// the cgroup is non-fatal and leaves the process in its parent cgroup.
+    /// Failing to join a cgroup that exists is still an error, as in runc.
     pub fn with_rootless(mut self, rootless: bool) -> Self {
         self.rootless = rootless;
         self
@@ -167,20 +169,11 @@ impl Manager {
     }
 
     fn attach_pid(&self, pid: Pid) -> Result<(), V2ManagerError> {
-        // when we encounter an expected write error in delegated cgroups
-        // we log and continue rather than error out hard
-        match common::write_cgroup_file(self.full_path.join(CGROUP_PROCS), pid) {
-            Ok(()) => Ok(()),
-            Err(err) if self.rootless && Self::is_permission_error(&err) => {
-                tracing::debug!(
-                    "rootless cgroup: cannot move process into {:?}: {err}; \
-                     leaving process in its parent cgroup",
-                    self.full_path
-                );
-                Ok(())
-            }
-            Err(err) => Err(err.into()),
-        }
+        // unlike a cgroup that cannot be created, one that exists but cannot
+        // be joined is an error even when rootless: the container would run
+        // outside the cgroup that kill, ps and delete read
+        common::write_cgroup_file(self.full_path.join(CGROUP_PROCS), pid)?;
+        Ok(())
     }
 
     // best-effort enabling of `controllers` in `{path}/cgroup.subtree_control`.
@@ -450,6 +443,46 @@ mod tests {
             "{result:?}"
         );
         assert!(tmp.path().join("parent/child").is_dir());
+    }
+
+    #[test]
+    fn test_rootless_add_task_tolerates_cgroup_it_cannot_create() {
+        // root ignores the directory mode
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        set_fixture(tmp.path(), util::CGROUP_CONTROLLERS, "").expect("set cgroup.controllers");
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o555)).expect("chmod root");
+
+        let manager = Manager::new(tmp.path().to_path_buf(), PathBuf::from("/child"))
+            .expect("create manager")
+            .with_rootless(true);
+        let result = manager.add_task(Pid::from_raw(1));
+
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).expect("chmod root");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!tmp.path().join("child").exists());
+    }
+
+    #[test]
+    fn test_rootless_add_task_fails_on_cgroup_it_cannot_join() {
+        // root ignores the file mode
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        fs::create_dir(tmp.path().join("child")).expect("create child");
+        let procs =
+            set_fixture(&tmp.path().join("child"), CGROUP_PROCS, "").expect("set cgroup.procs");
+        fs::set_permissions(&procs, fs::Permissions::from_mode(0o444)).expect("chmod procs");
+
+        let manager = Manager::new(tmp.path().to_path_buf(), PathBuf::from("/child"))
+            .expect("create manager")
+            .with_rootless(true);
+        let result = manager.add_task(Pid::from_raw(1));
+
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]
