@@ -301,6 +301,14 @@ pub fn initialize_seccomp(seccomp: &LinuxSeccomp) -> Result<Option<io::RawFd>> {
     // thread must have the CAP_SYS_ADMIN capability in its user namespace, or
     // the thread must already have the no_new_privs bit set.
     // Ref: https://man7.org/linux/man-pages/man2/seccomp.2.html
+    // Ensure unmentioned clone3 returns ENOSYS rather than EPERM so glibc falls back cleanly.
+    let has_clone3 = seccomp.syscalls().iter().flatten().any(|s| s.names().iter().any(|n| n == "clone3"));
+    if !has_clone3 && matches!(default_action, ScmpAction::Errno(_)) {
+        if let Ok(clone3) = ScmpSyscall::from_name("clone3") {
+            let _ = ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3);
+        }
+    }
+
     ctx.load()
         .map_err(|err| SeccompError::LoadContext { source: err })?;
 
