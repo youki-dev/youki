@@ -25,6 +25,7 @@ mod features;
 mod list;
 mod pause;
 mod ps;
+mod restore;
 mod resume;
 mod run;
 mod spec;
@@ -37,6 +38,7 @@ pub use features::Features;
 pub use list::List;
 pub use pause::Pause;
 pub use ps::Ps;
+pub use restore::Restore;
 pub use resume::Resume;
 pub use run::Run;
 pub use spec::Spec;
@@ -61,6 +63,8 @@ pub enum StandardCmd {
 // and other runtimes.
 #[derive(Subcommand, Debug)]
 pub enum CommonCmd {
+    // `checkpointt` and `restoret` have two t's at the end so that container engines do not use
+    // them yet: restore does not apply the cgroup resources.
     Checkpointt(Checkpoint),
     Events(Events),
     Exec(Exec),
@@ -68,6 +72,7 @@ pub enum CommonCmd {
     List(List),
     Pause(Pause),
     Ps(Ps),
+    Restoret(Restore),
     Resume(Resume),
     Run(Run),
     Update(Update),

@@ -38,7 +38,7 @@ fn parse_empty_ns(s: &str) -> Result<bool, anyhow::Error> {
     }
 }
 
-fn parse_cgroups_mode(s: &str) -> Result<rust_criu::CgMode, anyhow::Error> {
+pub(super) fn parse_cgroups_mode(s: &str) -> Result<rust_criu::CgMode, anyhow::Error> {
     match s {
         "ignore" => Ok(rust_criu::CgMode::IGNORE),
         "full" => Ok(rust_criu::CgMode::FULL),

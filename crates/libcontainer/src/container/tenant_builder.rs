@@ -317,7 +317,6 @@ impl TenantContainerBuilder {
                         tracing::debug!("inferred sub-cgroup path from landlord container: {s}")
                     }),
             },
-            process_label: self.process_label,
         };
 
         let (pid, foreground_pty_fd) = builder_impl.create()?;
@@ -416,10 +415,13 @@ impl TenantContainerBuilder {
         container: &Container,
     ) -> Result<(), LibcontainerError> {
         let process = if let Some(process) = &self.process {
-            self.get_process(process)?
+            self.get_process(process, spec)?
         } else {
             self.get_exec_process(spec)?
         };
+        Validator::validate_selinux_label(process.selinux_label().as_deref())?;
+        Validator::validate_user(process.user())?;
+        Validator::validate_process_cwd(&process)?;
 
         let container_pid = container.pid().ok_or(LibcontainerError::Other(
             "could not retrieve container init pid".into(),
@@ -454,7 +456,7 @@ impl TenantContainerBuilder {
         Ok(())
     }
 
-    fn get_process(&self, process: &Path) -> Result<Process, LibcontainerError> {
+    fn get_process(&self, process: &Path, spec: &Spec) -> Result<Process, LibcontainerError> {
         if !process.exists() {
             tracing::error!(?process, "process.json file does not exist");
             return Err(LibcontainerError::Other(
@@ -464,9 +466,19 @@ impl TenantContainerBuilder {
 
         let process = utils::open(process).map_err(LibcontainerError::OtherIO)?;
         let reader = BufReader::new(process);
-        let process_spec =
+        let mut process: Process =
             serde_json::from_reader(reader).map_err(LibcontainerError::OtherSerialization)?;
-        Ok(process_spec)
+
+        // An empty or missing label falls back to the container's, as in runc.
+        if process.selinux_label().as_deref().is_none_or(str::is_empty) {
+            let label = spec
+                .process()
+                .as_ref()
+                .and_then(|p| p.selinux_label().clone());
+            process.set_selinux_label(label);
+        }
+
+        Ok(process)
     }
 
     /// Builds the exec process from the container's process in the spec and
@@ -493,6 +505,10 @@ impl TenantContainerBuilder {
 
         if let Some(apparmor) = &self.apparmor {
             process.set_apparmor_profile(Some(apparmor.clone()));
+        }
+
+        if let Some(label) = self.process_label.as_ref().filter(|l| !l.is_empty()) {
+            process.set_selinux_label(Some(label.clone()));
         }
 
         let mut user = process.user().clone();
@@ -879,6 +895,7 @@ mod tests {
             )
             .oom_score_adj(100)
             .apparmor_profile("container-profile")
+            .selinux_label("container_t")
             .build()
             .unwrap();
         SpecBuilder::default().process(process).build().unwrap()
@@ -907,6 +924,7 @@ mod tests {
             process.apparmor_profile(),
             &Some("container-profile".to_string())
         );
+        assert_eq!(process.selinux_label(), &Some("container_t".to_string()));
         Ok(())
     }
 
@@ -920,6 +938,7 @@ mod tests {
             .with_additional_gids(vec![20])
             .with_tty(true)
             .with_apparmor(Some("exec-profile".to_string()))
+            .with_process_label(Some("exec_t".to_string()))
             .get_exec_process(&spec)?;
 
         assert_eq!(process.cwd(), &PathBuf::from("/tmp"));
@@ -932,6 +951,7 @@ mod tests {
             process.apparmor_profile(),
             &Some("exec-profile".to_string())
         );
+        assert_eq!(process.selinux_label(), &Some("exec_t".to_string()));
         Ok(())
     }
 
@@ -943,6 +963,33 @@ mod tests {
         assert_eq!(process.user().uid(), 0);
         assert_eq!(process.user().gid(), 1000);
         Ok(())
+    }
+    #[test]
+    fn exec_process_file_rejects_relative_cwd() {
+        let container_process = ProcessBuilder::default().cwd("/work").build().unwrap();
+        let mut spec = SpecBuilder::default()
+            .process(container_process)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let process_path = dir.path().join("process.json");
+
+        let process = ProcessBuilder::default().cwd("tmp").build().unwrap();
+        let process_json = serde_json::to_vec(&process).unwrap();
+        fs::write(&process_path, process_json).unwrap();
+
+        let builder = exec_builder().with_process(Some(process_path));
+        let result = builder.adapt_spec_for_tenant(&mut spec, &Container::default());
+
+        assert!(
+            matches!(
+                &result,
+                Err(LibcontainerError::InvalidSpec(
+                    ErrInvalidSpec::ProcessCwdNotAbsolute
+                ))
+            ),
+            "expected an invalid cwd error, got {result:?}"
+        );
     }
 
     // --- namespaces tests ---
@@ -1039,6 +1086,39 @@ mod tests {
             Some(&[spec_ns(Ipc), spec_ns(Pid)]),
         )?;
         assert_eq!(got, vec![want_ns(Ipc, "/proc/1/ns/ipc")]);
+        Ok(())
+    }
+
+    #[test]
+    fn exec_process_empty_label_keeps_spec_label() -> Result<(), LibcontainerError> {
+        let process = exec_builder()
+            .with_process_label(Some(String::new()))
+            .get_exec_process(&spec_with_process())?;
+
+        assert_eq!(process.selinux_label(), &Some("container_t".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn process_file_label_falls_back_to_spec_label() -> Result<(), Box<dyn std::error::Error>> {
+        let spec = spec_with_process();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("process.json");
+        for (file_label, want) in [
+            (Some("file_t"), "file_t"),
+            (Some(""), "container_t"),
+            (None, "container_t"),
+        ] {
+            let mut file_process = Process::default();
+            file_process.set_selinux_label(file_label.map(str::to_owned));
+            std::fs::write(&path, serde_json::to_vec(&file_process)?)?;
+
+            // --process-label is ignored with a process file, as in runc.
+            let process = exec_builder()
+                .with_process_label(Some("cli_t".to_string()))
+                .get_process(&path, &spec)?;
+            assert_eq!(process.selinux_label().as_deref(), Some(want));
+        }
         Ok(())
     }
 }

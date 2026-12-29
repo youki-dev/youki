@@ -70,53 +70,12 @@ impl Executor for DefaultExecutor {
             ))?;
 
         if let Some(args) = proc.args() {
-            let envs: Vec<String> = proc.env().as_ref().unwrap_or(&vec![]).clone();
-            let path_vars: Vec<&String> = envs.iter().filter(|&e| e.starts_with("PATH=")).collect();
-            if path_vars.is_empty() {
-                tracing::error!("PATH environment variable is not set");
-                Err(ExecutorValidationError::ArgValidationError(
-                    "PATH environment variable is not set".into(),
-                ))?;
-            }
-            let path_var = path_vars[0].trim_start_matches("PATH=");
-            match get_executable_path(&args[0], path_var) {
-                None => {
-                    tracing::error!(
-                        executable = ?args[0],
-                        "executable for container process not found in PATH",
-                    );
-                    Err(ExecutorValidationError::ArgValidationError(format!(
-                        "executable '{}' not found in $PATH",
-                        args[0]
-                    )))?;
-                }
-                Some(path) => match is_executable(&path) {
-                    Ok(true) => {
-                        tracing::debug!(executable = ?path, "found executable in executor");
-                    }
-                    Ok(false) => {
-                        tracing::error!(
-                            executable = ?path,
-                            "executable does not have the correct permission set",
-                        );
-                        Err(ExecutorValidationError::ArgValidationError(format!(
-                            "executable '{}' at path '{:?}' does not have correct permissions",
-                            args[0], path
-                        )))?;
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            executable = ?path,
-                            ?err,
-                            "failed to check permissions for executable",
-                        );
-                        Err(ExecutorValidationError::ArgValidationError(format!(
-                            "failed to check permissions for executable '{}' at path '{:?}' : {}",
-                            args[0], path, err
-                        )))?;
-                    }
-                },
-            }
+            let name = args.first().ok_or_else(|| {
+                ExecutorValidationError::ArgValidationError("process args cannot be empty".into())
+            })?;
+            let env = proc.env().as_deref().unwrap_or_default();
+            let path = get_executable_path(name, env)?;
+            tracing::debug!(executable = ?path, "found executable in executor");
         }
 
         Ok(())
@@ -127,19 +86,38 @@ pub fn get_executor() -> Box<dyn Executor> {
     Box::new(DefaultExecutor {})
 }
 
-fn get_executable_path(name: &str, path_var: &str) -> Option<PathBuf> {
-    // if path has / in it, we have to assume absolute path, as per runc impl
-    if name.contains('/') && PathBuf::from(name).exists() {
-        return Some(PathBuf::from(name));
+fn get_executable_path(name: &str, env: &[String]) -> Result<PathBuf, ExecutorValidationError> {
+    // Docker matches runc's error text to distinguish a missing command (127)
+    // from one that cannot be executed (126).
+    let exec_error = |reason: &str| {
+        ExecutorValidationError::ArgValidationError(format!("exec: {name:?}: {reason}"))
+    };
+    if name.contains('/') {
+        let path = PathBuf::from(name);
+        return match is_executable(&path) {
+            Ok(true) => Ok(path),
+            Ok(false) => Err(exec_error("permission denied")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(exec_error("no such file or directory"))
+            }
+            Err(err) => Err(exec_error(&err.to_string())),
+        };
     }
+
+    let Some(path_var) = env.iter().find_map(|var| var.strip_prefix("PATH=")) else {
+        tracing::error!("PATH environment variable is not set");
+        return Err(ExecutorValidationError::ArgValidationError(
+            "PATH environment variable is not set".into(),
+        ));
+    };
     for path in path_var.split(':') {
         let potential_path = PathBuf::from(path).join(name);
         // Skip candidates we cannot run, as execvp and runc's exec.LookPath do.
         if is_executable(&potential_path).unwrap_or(false) {
-            return Some(potential_path);
+            return Ok(potential_path);
         }
     }
-    None
+    Err(exec_error("executable file not found in $PATH"))
 }
 
 fn is_executable(path: &Path) -> std::result::Result<bool, std::io::Error> {
@@ -196,25 +174,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_validate_without_path() {
+        let executor = get_executor();
+        let validate = |args| {
+            let mut spec = Spec::default();
+            let process = spec.process_mut().as_mut().unwrap();
+            process.set_args(Some(args)).set_env(None);
+            executor.validate(&spec)
+        };
+
+        validate(vec!["/bin/sh".into()]).unwrap();
+        let err = validate(vec!["sh".into()]).unwrap_err();
+        assert_eq!(err.to_string(), "PATH environment variable is not set");
+        assert!(validate(vec![]).is_err());
+    }
+
+    #[test]
     fn test_get_executable_path() {
-        let non_existing_abs_path = "/some/non/existent/absolute/path";
-        let existing_abs_path = "/usr/bin/sh";
-        let existing_binary = "sh";
-        let non_existing_binary = "non-existent";
-        let path_value = "/usr/bin:/bin";
+        for name in ["/usr/bin/sh", "sh"] {
+            assert_eq!(
+                get_executable_path(name, &["PATH=/usr/bin:/bin".into()]).unwrap(),
+                Path::new("/usr/bin/sh")
+            );
+        }
+    }
 
-        assert_eq!(
-            get_executable_path(existing_abs_path, path_value),
-            Some(PathBuf::from(existing_abs_path))
-        );
-        assert_eq!(get_executable_path(non_existing_abs_path, path_value), None);
+    #[test]
+    fn test_docker_exec_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = [format!("PATH={}", tmp.path().display())];
+        let missing = tmp.path().join("missing");
+        let denied = tmp.path().join("denied");
+        std::fs::File::create(&denied).unwrap();
 
-        assert_eq!(
-            get_executable_path(existing_binary, path_value),
-            Some(PathBuf::from("/usr/bin/sh"))
-        );
-
-        assert_eq!(get_executable_path(non_existing_binary, path_value), None);
+        for (name, expected) in [
+            ("missing", "executable file not found in $PATH"),
+            (missing.to_str().unwrap(), "no such file or directory"),
+            (denied.to_str().unwrap(), "permission denied"),
+        ] {
+            let err = get_executable_path(name, &env).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]
@@ -228,14 +228,19 @@ mod tests {
             std::fs::File::create(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         }
-        let path_var = format!(
-            "{}:{}",
+        let env = [format!(
+            "PATH={}:{}",
             tmp.path().join("a").display(),
             tmp.path().join("b").display()
-        );
+        )];
         assert_eq!(
-            get_executable_path("cmd", &path_var),
-            Some(tmp.path().join("b").join("cmd"))
+            get_executable_path("cmd", &env).unwrap(),
+            tmp.path().join("b").join("cmd")
+        );
+        let err = get_executable_path("./cmd", &env).unwrap_err();
+        assert!(
+            err.to_string().contains("no such file or directory"),
+            "{err}"
         );
     }
 

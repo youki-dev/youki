@@ -169,7 +169,7 @@ fn test_memory_swap_max() -> TestResult {
     })
 }
 
-/// systemd knows MemoryZSwapMax since 253. runc 1.5.2, which the validation job uses, does
+/// systemd knows MemoryZSwapMax since 253. runc 1.5.3, which the validation job uses, does
 /// not send the zswap properties yet, so only the file is checked for it.
 fn test_memory_zswap_max() -> TestResult {
     let cgroup_name = "systemd_unified_memory_zswap_max";

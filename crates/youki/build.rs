@@ -1,19 +1,13 @@
 use anyhow::Result;
-use vergen_gitcl::{Emitter, GitclBuilder, RustcBuilder};
+use vergen_gitcl::{Emitter, Gitcl, Rustc};
 
 pub fn main() -> Result<()> {
-    if Emitter::default()
-        .add_instructions(&GitclBuilder::all_git()?)?
-        .add_instructions(&RustcBuilder::all_rustc()?)?
-        .emit()
-        .is_err()
-    {
-        // currently we only inject git sha, so just this
-        // else we will need to think of more elegant way to check
-        // what failed, and what needs to be added
-        println!("cargo:rustc-env=VERGEN_GIT_SHA=unknown");
-        println!("cargo:rustc-env=VERGEN_RUSTC_SEMVER=unknown");
-    }
+    // Variables that cannot be generated (e.g. when building without `.git`) are
+    // left unset, so read them with `option_env!`.
+    Emitter::default()
+        .add_instructions(&Gitcl::all_git())?
+        .add_instructions(&Rustc::all_rustc())?
+        .emit()?;
 
     // Embed libseccomp version at build time (only when seccomp feature is enabled)
     if std::env::var("CARGO_FEATURE_SECCOMP").is_ok() {

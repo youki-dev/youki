@@ -36,7 +36,7 @@ pub fn print_youki() {
     println!(
         "commit: {}-{}",
         env!("CARGO_PKG_VERSION"),
-        env!("VERGEN_GIT_SHA")
+        option_env!("VERGEN_GIT_SHA").unwrap_or("unknown")
     );
     println!("spec: {}", oci_spec::runtime::VERSION);
     println!(

@@ -5,12 +5,13 @@ use libc::IFNAMSIZ;
 use nix::sys::stat::stat;
 use oci_spec::runtime::{
     LinuxDeviceType, LinuxNamespaceType, LinuxResources, LinuxSchedulerPolicy, LinuxSeccompAction,
-    Spec,
+    Process, Spec, User,
 };
 
 use crate::container::mount_validation::validate_idmapped_mounts;
 use crate::error::ErrInvalidSpec;
-use crate::utils::is_in_new_userns;
+use crate::selinux::{self, SelinuxError};
+use crate::utils::{is_in_new_userns, normalize_sysctl_name};
 
 pub struct Validator;
 
@@ -22,9 +23,20 @@ impl Validator {
         Self::validate_spec_for_sysctl(spec)?;
         Self::validate_spec_for_scheduler(spec)?;
         Self::validate_spec_for_io_priority(spec)?;
+        if let Some(process) = spec.process() {
+            Self::validate_user(process.user())?;
+        }
         Self::validate_spec_for_intel_rdt(spec)?;
         Self::validate_spec_for_time_namespace(spec)?;
         Self::validate_spec_for_seccomp(spec)?;
+        Self::validate_selinux_label(
+            spec.process()
+                .as_ref()
+                .and_then(|p| p.selinux_label().as_deref()),
+        )?;
+        if let Some(process) = spec.process() {
+            Self::validate_process_cwd(process)?;
+        }
         if let Some(resources) = spec.linux().as_ref().and_then(|l| l.resources().as_ref()) {
             Self::validate_resources(resources)?;
         }
@@ -66,6 +78,21 @@ impl Validator {
         }
 
         true
+    }
+
+    /// A process label on a host without SELinux is an error, as in runc's validateProcessSpec.
+    pub(crate) fn validate_selinux_label(label: Option<&str>) -> Result<(), ErrInvalidSpec> {
+        if label.is_some_and(|l| !l.is_empty()) && !selinux::is_enabled() {
+            return Err(SelinuxError::NotEnabled.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_process_cwd(process: &Process) -> Result<(), ErrInvalidSpec> {
+        if !process.cwd().is_absolute() {
+            return Err(ErrInvalidSpec::ProcessCwdNotAbsolute);
+        }
+        Ok(())
     }
 
     // check if given spec is valid for netDevices
@@ -223,6 +250,14 @@ impl Validator {
             if has_masked_paths || has_readonly_paths {
                 return Err(ErrInvalidSpec::SysEntriesWithoutMntNamespace);
             }
+
+            if spec
+                .linux()
+                .as_ref()
+                .is_some_and(|l| l.rootfs_propagation().is_some())
+            {
+                return Err(ErrInvalidSpec::RootfsPropagationWithoutMntNamespace);
+            }
         }
 
         Ok(())
@@ -267,7 +302,15 @@ impl Validator {
                 let namespaces = linux.namespaces().as_ref();
 
                 for key in sysctls.keys() {
-                    let s = key.replace('/', ".");
+                    // Otherwise a name such as net/../kernel/sysrq passes the
+                    // net. check below but writes a sysctl outside the netns.
+                    if normalize_sysctl_name(key, '/')
+                        .split('/')
+                        .any(|c| c.is_empty() || c == "." || c == "..")
+                    {
+                        return Err(ErrInvalidSpec::SysctlInvalidName(key.clone()));
+                    }
+                    let s = normalize_sysctl_name(key, '.');
                     if valid_ipc_sysctls.contains(&s.as_str()) || s.starts_with("fs.mqueue.") {
                         if !has_ipc {
                             return Err(ErrInvalidSpec::SysctlNotAllowedInHostIpc(s));
@@ -396,6 +439,21 @@ impl Validator {
         Ok(())
     }
 
+    /// Rejects a uid or gid of 4294967295, i.e. (uid_t)-1 / (gid_t)-1, which
+    /// setresuid(2) / setresgid(2) read as "leave the id unchanged" while
+    /// reporting success, so it can never name a real user or group. Shared by
+    /// spec validation (create, run) and the exec path, whose --user / --process
+    /// ids are applied after the validator runs; set_id is the common backstop.
+    pub(crate) fn validate_user(user: &User) -> Result<(), ErrInvalidSpec> {
+        if user.uid() == u32::MAX {
+            return Err(ErrInvalidSpec::InvalidUserId("uid", user.uid()));
+        }
+        if user.gid() == u32::MAX {
+            return Err(ErrInvalidSpec::InvalidUserId("gid", user.gid()));
+        }
+        Ok(())
+    }
+
     fn validate_spec_for_intel_rdt(spec: &Spec) -> Result<(), ErrInvalidSpec> {
         if let Some(linux) = spec.linux() {
             if let Some(intel_rdt) = linux.intel_rdt() {
@@ -497,6 +555,7 @@ mod tests {
         IOPriorityClass, LinuxBuilder, LinuxDeviceCgroupBuilder, LinuxIOPriorityBuilder,
         LinuxIdMappingBuilder, LinuxIntelRdtBuilder, LinuxNamespaceBuilder, LinuxNetDevice,
         LinuxSeccompBuilder, LinuxSyscallBuilder, ProcessBuilder, SchedulerBuilder, SpecBuilder,
+        UserBuilder,
     };
     use serial_test::serial;
 
@@ -755,6 +814,40 @@ mod tests {
             .build()
             .unwrap();
         assert!(Validator::validate_spec_for_mnt_namespace(&spec_with_mnt_and_readonly).is_ok());
+
+        let spec_no_mnt_with_slave = SpecBuilder::default()
+            .linux(
+                LinuxBuilder::default()
+                    .namespaces(vec![])
+                    .masked_paths(vec![])
+                    .readonly_paths(vec![])
+                    .rootfs_propagation("slave")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(matches!(
+            Validator::validate_spec_for_mnt_namespace(&spec_no_mnt_with_slave).unwrap_err(),
+            ErrInvalidSpec::RootfsPropagationWithoutMntNamespace
+        ));
+
+        let spec_with_mnt_and_slave = SpecBuilder::default()
+            .linux(
+                LinuxBuilder::default()
+                    .namespaces(vec![
+                        LinuxNamespaceBuilder::default()
+                            .typ(LinuxNamespaceType::Mount)
+                            .build()
+                            .unwrap(),
+                    ])
+                    .rootfs_propagation("slave")
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(Validator::validate_spec_for_mnt_namespace(&spec_with_mnt_and_slave).is_ok());
     }
 
     #[test]
@@ -822,6 +915,48 @@ mod tests {
             Validator::validate_spec_for_sysctl(&spec_uts_conflict).unwrap_err(),
             ErrInvalidSpec::SysctlConflictsWithOci(_, _)
         ));
+
+        let spec_with_net_sysctl = |name: &str| {
+            SpecBuilder::default()
+                .linux(
+                    LinuxBuilder::default()
+                        .namespaces(vec![
+                            LinuxNamespaceBuilder::default()
+                                .typ(LinuxNamespaceType::Network)
+                                .build()
+                                .unwrap(),
+                        ])
+                        .sysctl(HashMap::from([(name.to_string(), "1".to_string())]))
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+                .unwrap()
+        };
+        for name in [
+            "net.ipv4.conf.eth0/100.rp_filter",
+            "net/ipv4/conf/eth0.100/rp_filter",
+        ] {
+            assert!(
+                Validator::validate_spec_for_sysctl(&spec_with_net_sysctl(name)).is_ok(),
+                "{name}"
+            );
+        }
+        for name in [
+            "net/../kernel/sysrq",
+            "net...kernel.sysrq",
+            "net.ipv4..ip_forward",
+            "/net/ipv4/ip_forward",
+            "net/ipv4/ip_forward/",
+        ] {
+            assert!(
+                matches!(
+                    Validator::validate_spec_for_sysctl(&spec_with_net_sysctl(name)).unwrap_err(),
+                    ErrInvalidSpec::SysctlInvalidName(_)
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1039,6 +1174,23 @@ mod tests {
             .build()
             .unwrap();
         assert!(Validator::validate_spec_for_io_priority(&valid_spec_edge).is_ok());
+    }
+
+    #[test]
+    fn test_validate_user() {
+        let user = |uid: u32, gid: u32| UserBuilder::default().uid(uid).gid(gid).build().unwrap();
+
+        assert!(Validator::validate_user(&user(0, 0)).is_ok());
+        assert!(Validator::validate_user(&user(1000, 1000)).is_ok());
+
+        assert!(matches!(
+            Validator::validate_user(&user(u32::MAX, 0)).unwrap_err(),
+            ErrInvalidSpec::InvalidUserId("uid", v) if v == u32::MAX
+        ));
+        assert!(matches!(
+            Validator::validate_user(&user(0, u32::MAX)).unwrap_err(),
+            ErrInvalidSpec::InvalidUserId("gid", v) if v == u32::MAX
+        ));
     }
 
     #[test]
@@ -1492,5 +1644,37 @@ mod tests {
 
         // No devices at all is fine too.
         Validator::validate_resources(&LinuxResources::default()).unwrap();
+    }
+
+    #[test]
+    fn test_validate_selinux_label() {
+        assert!(Validator::validate_selinux_label(None).is_ok());
+        assert!(Validator::validate_selinux_label(Some("")).is_ok());
+        let result = Validator::validate_selinux_label(Some("system_u:system_r:container_t:s0"));
+        if selinux::is_enabled() {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(ErrInvalidSpec::Selinux(SelinuxError::NotEnabled))
+            ));
+        }
+    }
+    #[test]
+    fn test_validate_process_cwd() {
+        let cases = [("tmp", false), ("", false), ("/tmp", true)];
+        for (cwd, expected_ok) in cases {
+            let path = PathBuf::from(cwd);
+            let process = ProcessBuilder::default().cwd(path).build().unwrap();
+
+            let spec = SpecBuilder::default().process(process).build().unwrap();
+
+            let result = Validator::validate_spec(&spec, false);
+            assert_eq!(
+                result.is_ok(),
+                expected_ok,
+                "expected a relative cwd to be rejected"
+            );
+        }
     }
 }

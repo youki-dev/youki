@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use oci_spec::runtime::Spec;
+use scopeguard::ScopeGuard;
 use user_ns::UserNamespaceConfig;
 
 use super::builder::ContainerBuilder;
@@ -58,6 +59,14 @@ impl InitContainerBuilder {
 
     pub fn with_detach(mut self, detached: bool) -> Self {
         self.detached = detached;
+        self
+    }
+
+    /// Sets the console socket path. For restore this is required for
+    /// terminal containers, as the PTY master can only be delivered through
+    /// the console socket (see build_for_restore).
+    pub fn with_console_socket<P: Into<PathBuf>>(mut self, path: Option<P>) -> Self {
+        self.base = self.base.with_console_socket(path);
         self
     }
 
@@ -135,7 +144,6 @@ impl InitContainerBuilder {
             as_sibling: self.as_sibling,
             cgroup_path: config.cgroup_path.clone(),
             sub_cgroup_path: None,
-            process_label: None,
         };
 
         let (_, foreground_pty_fd) = builder_impl.create()?;
@@ -143,6 +151,88 @@ impl InitContainerBuilder {
         container.refresh_state()?;
 
         Ok((container, foreground_pty_fd))
+    }
+
+    /// Creates a container for restore without starting the init process.
+    /// This follows the runc pattern where createContainer only sets up the
+    /// container configuration, and the actual process is restored by CRIU.
+    pub fn build_for_restore(self) -> Result<Container, LibcontainerError> {
+        // For restore, we load the spec without canonicalizing rootfs
+        // because the rootfs may not be mounted yet (podman unmounts it after checkpoint)
+        let spec = self.load_spec_for_restore()?;
+        // Validate terminal/console-socket before any state is created on disk,
+        // mirroring build(). For restore the PTY master of the restored process
+        // can only be delivered through the console socket (CRIU's
+        // orphan-pts-master notification), so a terminal container always
+        // requires one, regardless of detach. The console socket is passed to
+        // the builder by the restore command for exactly this check.
+        //
+        // TODO: attached restore of a terminal container is not supported yet.
+        // runc creates a private socketpair and relays the PTY between the
+        // restored process and the caller (setupIO in utils_linux.go); until
+        // that plumbing exists, attaching to a restored terminal container
+        // cannot forward its stdio. Ref: runc criu_linux.go / utils_linux.go
+        self.base.check_terminal(&spec, true)?;
+
+        let user_ns_config = UserNamespaceConfig::new(&spec)?;
+        let use_systemd = self.cgroup_uses_systemd(user_ns_config.as_ref());
+
+        self.create_container_for_restore(&spec, use_systemd)
+    }
+
+    /// Creates the container directory and saves the initial state for restore.
+    /// Nothing is left on disk if this fails.
+    fn create_container_for_restore(
+        &self,
+        spec: &Spec,
+        use_systemd: bool,
+    ) -> Result<Container, LibcontainerError> {
+        // Container::restore() cleans up after its own failures, but it is never
+        // reached when one of the steps below fails, so remove the directory here.
+        // Otherwise a retry would fail because the container already exists.
+        let container_dir = scopeguard::guard(self.create_container_dir()?, |dir| {
+            if let Err(err) = fs::remove_dir_all(&dir) {
+                tracing::error!(?dir, ?err, "failed to clean up container directory");
+            }
+        });
+
+        let mut container = self.create_container_state(&container_dir, use_systemd)?;
+        container.set_annotations(spec.annotations().clone());
+
+        // Save the YoukiConfig for later use
+        let config = YoukiConfig::from_spec_with_cgroup_manager(spec, container.id(), use_systemd)?;
+        config.save(&*container_dir).map_err(|err| {
+            tracing::error!(container_dir = ?*container_dir, "failed to save config: {}", err);
+            err
+        })?;
+
+        // Save the container state
+        container.save()?;
+
+        ScopeGuard::into_inner(container_dir);
+
+        Ok(container)
+    }
+
+    /// Load spec for restore without canonicalizing rootfs.
+    /// This is needed because the rootfs may not be mounted yet when restoring.
+    fn load_spec_for_restore(&self) -> Result<Spec, LibcontainerError> {
+        let source_spec_path = self.bundle.join("config.json");
+        let mut spec = Spec::load(source_spec_path)?;
+        Self::validate_spec(&spec)?;
+
+        // The rootfs is recorded in YoukiConfig and shown by `youki list`, so make it
+        // absolute like load_spec() does, but without requiring it to exist.
+        if let Some(root) = spec.root_mut() {
+            let bundle = fs::canonicalize(&self.bundle).map_err(|err| {
+                tracing::error!(bundle = ?self.bundle, "failed to canonicalize bundle: {}", err);
+                LibcontainerError::OtherIO(err)
+            })?;
+            let path = bundle.join(root.path()).normalize();
+            root.set_path(path);
+        }
+
+        Ok(spec)
     }
 
     fn create_container_dir(&self) -> Result<PathBuf, LibcontainerError> {
@@ -175,7 +265,7 @@ impl InitContainerBuilder {
             tracing::error!(bundle = ?self.bundle, "failed to canonicalize rootfs: {}", err);
             err
         })?;
-        self.resolve_relative_bind_sources(&mut spec)?;
+        Self::resolve_relative_bind_sources(&self.bundle, &mut spec)?;
 
         Ok(spec)
     }
@@ -183,12 +273,15 @@ impl InitContainerBuilder {
     /// Resolve relative bind mount sources against the bundle directory.
     ///
     /// See: https://github.com/opencontainers/runc/blob/c17aefd6c669df803b7dada41a9dc1737b54f78c/libcontainer/specconv/spec_linux.go#L653
-    fn resolve_relative_bind_sources(&self, spec: &mut Spec) -> Result<(), LibcontainerError> {
+    pub(super) fn resolve_relative_bind_sources(
+        bundle: &Path,
+        spec: &mut Spec,
+    ) -> Result<(), LibcontainerError> {
         let Some(mounts) = spec.mounts_mut() else {
             return Ok(());
         };
-        let bundle = fs::canonicalize(&self.bundle).map_err(|err| {
-            tracing::error!(bundle = ?self.bundle, "failed to canonicalize bundle: {}", err);
+        let bundle = fs::canonicalize(bundle).map_err(|err| {
+            tracing::error!(?bundle, "failed to canonicalize bundle: {}", err);
             LibcontainerError::OtherIO(err)
         })?;
 
@@ -275,7 +368,7 @@ impl InitContainerBuilder {
 
 #[cfg(test)]
 mod tests {
-    use oci_spec::runtime::{MountBuilder, SpecBuilder};
+    use oci_spec::runtime::{LinuxBuilder, MountBuilder, SpecBuilder};
 
     use super::*;
     use crate::container::builder::ContainerBuilder;
@@ -324,11 +417,36 @@ mod tests {
     }
 
     #[test]
+    fn test_create_container_for_restore_cleans_up_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let builder = ContainerBuilder::new("test-id".to_owned(), SyscallType::default())
+            .with_root_path(tmp.path())
+            .unwrap()
+            .as_init(&bundle);
+        let container_dir = tmp.path().join("test-id");
+
+        // Creating YoukiConfig fails without the linux section, after the
+        // container directory has been created.
+        let mut spec = SpecBuilder::default().build().unwrap();
+        spec.set_linux(None);
+        assert!(matches!(
+            builder.create_container_for_restore(&spec, true),
+            Err(LibcontainerError::Config(_))
+        ));
+        assert!(!container_dir.exists());
+
+        // A retry with a valid spec succeeds and keeps the directory.
+        spec.set_linux(Some(LinuxBuilder::default().build().unwrap()));
+        builder.create_container_for_restore(&spec, true).unwrap();
+        assert!(container_dir.exists());
+    }
+
+    #[test]
     fn test_resolve_relative_bind_sources() {
         let bundle_dir = tempfile::tempdir().unwrap();
         let bundle = fs::canonicalize(bundle_dir.path()).unwrap();
-        let builder =
-            ContainerBuilder::new("test-id".to_owned(), SyscallType::default()).as_init(&bundle);
 
         let mount = |source: &str, typ: &str, options: Vec<&str>| {
             MountBuilder::default()
@@ -353,7 +471,7 @@ mod tests {
             .build()
             .unwrap();
 
-        builder.resolve_relative_bind_sources(&mut spec).unwrap();
+        InitContainerBuilder::resolve_relative_bind_sources(&bundle, &mut spec).unwrap();
 
         let sources: Vec<&PathBuf> = spec
             .mounts()
