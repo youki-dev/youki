@@ -3,8 +3,10 @@ use std::os::unix::fs::{PermissionsExt, chown};
 
 use anyhow::{Context, Ok, Result, bail};
 use oci_spec::runtime::{
-    LinuxBuilder, LinuxIdMappingBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, ProcessBuilder,
-    RootBuilder, Spec, SpecBuilder, UserBuilder, get_default_namespaces,
+    LinuxBuilder, LinuxIdMappingBuilder, LinuxNamespaceBuilder, LinuxNamespaceType,
+    LinuxSeccompAction, LinuxSeccompArgBuilder, LinuxSeccompBuilder, LinuxSeccompOperator,
+    LinuxSyscallBuilder, ProcessBuilder, RootBuilder, Spec, SpecBuilder, UserBuilder,
+    get_default_namespaces,
 };
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
@@ -101,34 +103,6 @@ fn process_cwd_user_only_test() -> TestResult {
     })
 }
 
-// The runtime must not pass its own ignored SIGPIPE on to the container process.
-// This uses a shell, because the Rust runtime of runtimetest ignores SIGPIPE too.
-fn process_sigpipe_test() -> TestResult {
-    // SIGPIPE is signal 13, so it is the lowest bit of the 4th hex digit from the right.
-    let script = r#"
-while read -r key value; do
-    [ "$key" = "SigIgn:" ] || continue
-    case "$value" in
-    *[13579bdf]???) echo "SIGPIPE is ignored, SigIgn: $value" >&2 ;;
-    esac
-done </proc/self/status
-"#;
-    let process = test_result!(
-        ProcessBuilder::default()
-            .args(vec!["sh".to_string(), "-c".to_string(), script.to_string()])
-            .build()
-            .context("failed to build process")
-    );
-    let spec = test_result!(
-        SpecBuilder::default()
-            .process(process)
-            .build()
-            .context("failed to build spec")
-    );
-
-    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
-}
-
 fn create_cwd_missing_spec() -> Result<Spec> {
     SpecBuilder::default()
         .root(
@@ -154,6 +128,63 @@ fn process_cwd_missing_test() -> TestResult {
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
+// The runtime must not pass its own ignored SIGPIPE on to the container process.
+// This uses a shell, because the Rust runtime of runtimetest ignores SIGPIPE too.
+fn create_sigpipe_spec() -> Result<Spec> {
+    // SIGPIPE is signal 13, so it is the lowest bit of the 4th hex digit from the right.
+    let script = r#"
+while read -r key value; do
+    [ "$key" = "SigIgn:" ] || continue
+    case "$value" in
+    *[13579bdf]???) echo "SIGPIPE is ignored, SigIgn: $value" >&2 ;;
+    esac
+done </proc/self/status
+"#;
+    SpecBuilder::default()
+        .process(
+            ProcessBuilder::default()
+                .args(vec!["sh".to_string(), "-c".to_string(), script.to_string()])
+                .build()?,
+        )
+        .build()
+        .context("failed to build spec")
+}
+
+fn process_sigpipe_test() -> TestResult {
+    let spec = test_result!(create_sigpipe_spec());
+
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
+// The seccomp profile does not allow changing the action of SIGPIPE, so the runtime must
+// do that before it applies the profile.
+fn process_sigpipe_seccomp_test() -> TestResult {
+    let mut spec = test_result!(create_sigpipe_spec());
+    let seccomp = LinuxSeccompBuilder::default()
+        .default_action(LinuxSeccompAction::ScmpActAllow)
+        .syscalls(vec![
+            LinuxSyscallBuilder::default()
+                .names(vec!["rt_sigaction".to_string()])
+                .action(LinuxSeccompAction::ScmpActErrno)
+                .args(vec![
+                    LinuxSeccompArgBuilder::default()
+                        .index(0usize)
+                        .value(13u64)
+                        .op(LinuxSeccompOperator::ScmpCmpEq)
+                        .build()
+                        .unwrap(),
+                ])
+                .build()
+                .unwrap(),
+        ])
+        .build()
+        .unwrap();
+    let linux = LinuxBuilder::default().seccomp(seccomp).build().unwrap();
+    spec.set_linux(Some(linux));
+
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
 pub fn get_process_test() -> TestGroup {
     let mut process_test_group = TestGroup::new("process");
 
@@ -167,11 +198,16 @@ pub fn get_process_test() -> TestGroup {
         Box::new(process_cwd_missing_test),
     );
     let sigpipe_test = Test::new("process_sigpipe_test", Box::new(process_sigpipe_test));
+    let sigpipe_seccomp_test = Test::new(
+        "process_sigpipe_seccomp_test",
+        Box::new(process_sigpipe_seccomp_test),
+    );
     process_test_group.add(vec![
         Box::new(test),
         Box::new(cwd_user_only_test),
         Box::new(cwd_missing_test),
         Box::new(sigpipe_test),
+        Box::new(sigpipe_seccomp_test),
     ]);
 
     process_test_group
