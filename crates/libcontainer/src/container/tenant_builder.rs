@@ -421,6 +421,7 @@ impl TenantContainerBuilder {
         };
         Validator::validate_selinux_label(process.selinux_label().as_deref())?;
         Validator::validate_user(process.user())?;
+        Validator::validate_process_cwd(&process)?;
 
         let container_pid = container.pid().ok_or(LibcontainerError::Other(
             "could not retrieve container init pid".into(),
@@ -962,6 +963,33 @@ mod tests {
         assert_eq!(process.user().uid(), 0);
         assert_eq!(process.user().gid(), 1000);
         Ok(())
+    }
+    #[test]
+    fn exec_process_file_rejects_relative_cwd() {
+        let container_process = ProcessBuilder::default().cwd("/work").build().unwrap();
+        let mut spec = SpecBuilder::default()
+            .process(container_process)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let process_path = dir.path().join("process.json");
+
+        let process = ProcessBuilder::default().cwd("tmp").build().unwrap();
+        let process_json = serde_json::to_vec(&process).unwrap();
+        fs::write(&process_path, process_json).unwrap();
+
+        let builder = exec_builder().with_process(Some(process_path));
+        let result = builder.adapt_spec_for_tenant(&mut spec, &Container::default());
+
+        assert!(
+            matches!(
+                &result,
+                Err(LibcontainerError::InvalidSpec(
+                    ErrInvalidSpec::ProcessCwdNotAbsolute
+                ))
+            ),
+            "expected an invalid cwd error, got {result:?}"
+        );
     }
 
     // --- namespaces tests ---
