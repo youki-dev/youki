@@ -6,6 +6,7 @@
 use std::fs::{DirBuilder, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use libcgroups::common::CgroupSetup::{Hybrid, Legacy};
@@ -184,9 +185,75 @@ pub fn handle_checkpointing_external_namespaces(
     Ok(())
 }
 
+/// Handle restoring of external namespaces.
+///
+/// This follows runc's `handleRestoringExternalNamespaces` function.
+/// CRIU wants the information about an existing namespace like this:
+/// `--inherit-fd fd[<fd>]:<key>`
+///
+/// The <key> needs to be the same as during checkpointing.
+/// We are always using 'extRoot<TYPE>NS' as the key.
+///
+/// Ref: https://github.com/opencontainers/runc/blob/v1.4.0/libcontainer/criu_linux.go
+pub(super) fn handle_restoring_external_namespaces(
+    criu: &mut Criu,
+    spec: &Spec,
+    ns_type: LinuxNamespaceType,
+    extra_files: &mut Vec<File>,
+) -> Result<(), LibcontainerError> {
+    let ns_path = match get_namespace_path(spec, ns_type) {
+        Some(path) => path,
+        None => return Ok(()), // No external namespace configured
+    };
+
+    // Open the namespace file.
+    // If a specific network namespace is defined it must exist.
+    let ns_file = File::open(&ns_path).map_err(|err| {
+        tracing::error!(?ns_path, ?err, "failed to open namespace for restore");
+        LibcontainerError::OtherIO(err)
+    })?;
+
+    let key = criu_ns_to_key(ns_name(ns_type));
+
+    let fd = ns_file.as_raw_fd();
+
+    // The new rust-criu passes the original fd number in the inherit_fd protobuf
+    // and relies on CRIU inheriting the fd via fork/exec rather than SCM_RIGHTS.
+    // Rust's File::open() sets O_CLOEXEC by default, so we must clear FD_CLOEXEC
+    // to ensure CRIU inherits this fd at the same number in its own process.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(LibcontainerError::Other(format!(
+            "failed to get fd flags for namespace fd {}: {}",
+            fd,
+            std::io::Error::last_os_error()
+        )));
+    }
+    let ret = unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+    if ret < 0 {
+        return Err(LibcontainerError::Other(format!(
+            "failed to clear FD_CLOEXEC on namespace fd {}: {}",
+            fd,
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    criu.add_inherit_fd(fd, key)
+        .map_err(|e| LibcontainerError::Other(format!("failed to add inherit_fd: {}", e)))?;
+
+    tracing::debug!(?ns_path, fd, "adding inherit_fd for namespace restore");
+    extra_files.push(ns_file);
+
+    Ok(())
+}
+
 /// Filename used to persist stdin/stdout/stderr symlink targets at checkpoint
 /// so they can be inherited by the restored process.
 pub(super) const DESCRIPTORS_JSON: &str = "descriptors.json";
+
+/// Name of the directory under the container state directory that restore
+/// bind-mounts the container rootfs onto while CRIU is running.
+pub(super) const CRIU_ROOT_DIR: &str = "criu-root";
 
 /// Open the CRIU image directory and return its `File`.
 ///
@@ -254,6 +321,58 @@ pub(super) fn configure_criu_common_options(
     criu.set_orphan_pts_master(true);
     criu.set_manage_cgroups(true);
     criu.cgroups_mode(manage_cgroups_mode);
+}
+
+/// Handle restoring of all namespaces.
+///
+/// This follows runc's `handleRestoringNamespaces` function.
+/// For NET and PID namespaces, use inherit_fd.
+/// For other namespaces with paths, use join_ns (not yet implemented in rust_criu).
+///
+/// Ref: https://github.com/opencontainers/runc/blob/v1.4.0/libcontainer/criu_linux.go
+pub(super) fn handle_restoring_namespaces(
+    criu: &mut Criu,
+    spec: &Spec,
+    extra_files: &mut Vec<File>,
+) -> Result<(), LibcontainerError> {
+    if let Some(linux) = spec.linux() {
+        if let Some(namespaces) = linux.namespaces() {
+            for ns in namespaces {
+                match ns.typ() {
+                    LinuxNamespaceType::Network | LinuxNamespaceType::Pid => {
+                        // For network and PID namespaces, use inherit_fd.
+                        // CRIU_VERSION_MINIMUM (3.15.0) already satisfies the per-namespace
+                        // version requirements (NET >= 3.11.0, PID >= 3.15.0).
+                        handle_restoring_external_namespaces(criu, spec, ns.typ(), extra_files)?;
+                    }
+                    LinuxNamespaceType::Cgroup => {
+                        if ns.path().is_some() {
+                            // CRIU does not support restoring into an existing cgroup namespace.
+                            // Ref: runc handleRestoringNamespaces()
+                            return Err(LibcontainerError::Other(
+                                "cannot restore into an existing cgroup namespace".to_string(),
+                            ));
+                        }
+                    }
+                    _ => {
+                        // For other namespaces (IPC, UTS, User, Mount, Time) with a path,
+                        // runc uses JoinNs protobuf to pass the namespace fd to CRIU.
+                        // TODO: Implement JoinNs support once rust_criu exposes the API.
+                        // Ref: runc handleRestoringNamespaces()
+                        if ns.path().is_some() {
+                            return Err(LibcontainerError::Other(format!(
+                                "restoring into an existing {:?} namespace is not yet supported \
+                                 (JoinNs is not implemented in rust_criu)",
+                                ns.typ()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -327,6 +446,72 @@ mod tests {
             resolve_mount_dest_in_rootfs(rootfs, "/data").unwrap(),
             "/var/lib"
         );
+    }
+
+    // ── handle_restoring_namespaces ───────────────────────────────────────────
+
+    fn make_spec_with_ns(
+        ns_type: LinuxNamespaceType,
+        path: Option<&str>,
+    ) -> oci_spec::runtime::Spec {
+        use oci_spec::runtime::{LinuxBuilder, LinuxNamespaceBuilder, SpecBuilder};
+        let mut ns_builder = LinuxNamespaceBuilder::default().typ(ns_type);
+        if let Some(p) = path {
+            ns_builder = ns_builder.path(p);
+        }
+        let ns = ns_builder.build().unwrap();
+        let linux = LinuxBuilder::default()
+            .namespaces(vec![ns])
+            .build()
+            .unwrap();
+        SpecBuilder::default().linux(linux).build().unwrap()
+    }
+
+    #[test]
+    fn test_handle_restoring_namespaces_errors_for_ipc_with_path() {
+        let mut criu = Criu::new().unwrap();
+        let spec = make_spec_with_ns(LinuxNamespaceType::Ipc, Some("/proc/1/ns/ipc"));
+        let mut extra = Vec::new();
+        let err = handle_restoring_namespaces(&mut criu, &spec, &mut extra).unwrap_err();
+        assert!(
+            err.to_string().contains("not yet supported"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_handle_restoring_namespaces_errors_for_uts_with_path() {
+        let mut criu = Criu::new().unwrap();
+        let spec = make_spec_with_ns(LinuxNamespaceType::Uts, Some("/proc/1/ns/uts"));
+        let mut extra = Vec::new();
+        let err = handle_restoring_namespaces(&mut criu, &spec, &mut extra).unwrap_err();
+        assert!(err.to_string().contains("not yet supported"));
+    }
+
+    #[test]
+    fn test_handle_restoring_namespaces_ok_for_ipc_without_path() {
+        // IPC ns without path means CRIU creates it internally — must not error.
+        let mut criu = Criu::new().unwrap();
+        let spec = make_spec_with_ns(LinuxNamespaceType::Ipc, None);
+        let mut extra = Vec::new();
+        assert!(handle_restoring_namespaces(&mut criu, &spec, &mut extra).is_ok());
+    }
+
+    #[test]
+    fn test_handle_restoring_namespaces_errors_for_cgroup_with_path() {
+        let mut criu = Criu::new().unwrap();
+        let spec = make_spec_with_ns(LinuxNamespaceType::Cgroup, Some("/proc/1/ns/cgroup"));
+        let mut extra = Vec::new();
+        let err = handle_restoring_namespaces(&mut criu, &spec, &mut extra).unwrap_err();
+        assert!(err.to_string().contains("cgroup namespace"));
+    }
+
+    #[test]
+    fn test_handle_restoring_namespaces_ok_for_cgroup_without_path() {
+        let mut criu = Criu::new().unwrap();
+        let spec = make_spec_with_ns(LinuxNamespaceType::Cgroup, None);
+        let mut extra = Vec::new();
+        assert!(handle_restoring_namespaces(&mut criu, &spec, &mut extra).is_ok());
     }
 
     // ── resolve_mount_dest_in_rootfs ──────────────────────────────────────────
