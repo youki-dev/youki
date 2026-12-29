@@ -18,7 +18,7 @@ pub const IO_WEIGHT: &str = "IOWeight";
 pub enum SystemdIoError {
     #[error("File path for specified device with major:{0} , minor:{1} not found")]
     DeviceNotFound(i64, i64),
-    #[error("invalid weight {0}: must be in range [10, 1000]")]
+    #[error("invalid weight {0}: must be in range [1, 1000]")]
     InvalidWeight(u16),
 }
 
@@ -81,7 +81,7 @@ impl Io {
         if let Some(weight) = blkio.weight() {
             // A weight of 0 is unset, as in the cgroupfs driver.
             if weight != 0 {
-                if !(10..=1000).contains(&weight) {
+                if weight > 1000 {
                     return Err(SystemdIoError::InvalidWeight(weight));
                 }
                 // Only the property is sent; the weight is not written to cgroupfs as well.
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn test_apply_rejects_weight_out_of_range() {
-        for weight in [1u16, 9, 1001, u16::MAX] {
+        for weight in [1001u16, u16::MAX] {
             let blkio = LinuxBlockIoBuilder::default()
                 .weight(weight)
                 .build()
@@ -322,6 +322,27 @@ mod tests {
                 "unexpected error for weight {weight}: {err:?}"
             );
             assert!(props.is_empty(), "weight {weight}");
+        }
+    }
+
+    #[test]
+    fn test_apply_accepts_weight_below_ten() {
+        // Weights 1 to 9 reach io.bfq.weight unchanged: on systemd 250 the pre-image is the
+        // weight itself for anything up to the default of 100.
+        for weight in [1u16, 5, 9] {
+            let blkio = LinuxBlockIoBuilder::default()
+                .weight(weight)
+                .build()
+                .expect("build blkio spec");
+            let mut props: HashMap<&str, Variant> = HashMap::new();
+
+            Io::apply(&blkio, 250, &mut props).expect("weight below 10 must be accepted");
+
+            assert_eq!(
+                props.get(IO_WEIGHT),
+                Some(&Variant::U64(u64::from(weight))),
+                "weight {weight}"
+            );
         }
     }
 
