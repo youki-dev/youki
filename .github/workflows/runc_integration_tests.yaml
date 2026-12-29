@@ -8,6 +8,11 @@ on:
 # Keep this scheduled/manual until a complete run establishes the baseline
 # failures and duration; it is not yet suitable as a required PR check.
 
+permissions:
+  contents: read
+  # To download the results of an earlier run.
+  actions: read
+
 jobs:
   runc-integration-tests:
     runs-on: ubuntu-24.04
@@ -49,4 +54,28 @@ jobs:
         run: |
           sed "s;^profile runc /usr/sbin/;profile runc-test $(pwd)/tests/runc/src/github.com/opencontainers/runc/;" < /etc/apparmor.d/runc | sudo apparmor_parser
       - name: Runc integration test
+        env:
+          RUNC_TEST_RESULTS: runc-results
         run: just test-runc-comp
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runc-test-results
+          path: runc-results
+          # A rerun of this run replaces its results.
+          overwrite: true
+      - name: Test the report script
+        if: always()
+        run: tests/runc/runc_test_report_test.sh
+      # This step only reports, so its failure does not fail the job.
+      - name: Report the results
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Without earlier results the report has no comparison, and the line says why.
+          earlier=$(tests/runc/runc_previous_results.sh runc-previous) || true
+          tests/runc/runc_test_report.sh runc-results runc-previous >> "$GITHUB_STEP_SUMMARY"
+          printf '\n%s\n' "$earlier" >> "$GITHUB_STEP_SUMMARY"

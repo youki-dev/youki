@@ -30,3 +30,19 @@ A test that moved to another file counts as removed and new, so set its `[skip]`
 $ git submodule update --init --recursive
 $ just test-runc-comp
 ```
+
+## Results and report
+
+Set `RUNC_TEST_RESULTS` to a directory to keep the result of each test.
+The runner writes two files there: `pattern`, a copy of the pattern file,
+and `results.tsv`, with `pass`, `fail` or `self-skip` (the test skipped itself) for each test it ran.
+`runc_test_report.sh NEW [OLD]` prints a Markdown report of one such directory,
+with the changes since an earlier one.
+
+```console
+$ RUNC_TEST_RESULTS=/tmp/runc-results just test-runc-comp
+$ tests/runc/runc_test_report.sh /tmp/runc-results
+```
+
+The nightly run shows the report on its page, compared with the newest of the last 30 nightly runs that has complete results,
+and uploads its own results as the artifact `runc-test-results`.
