@@ -78,7 +78,11 @@ pub struct Manager {
     root_path: PathBuf,
     cgroup_path: PathBuf,
     full_path: PathBuf,
+    /// Whether the manager operates in a rootless environment
+    #[cfg_attr(not(feature = "cgroupsv2_devices"), allow(dead_code))]
     rootless: bool,
+    /// Whether a permission error while creating the cgroup is tolerated
+    permission_fallback: bool,
 }
 
 impl Manager {
@@ -94,6 +98,7 @@ impl Manager {
             cgroup_path,
             full_path,
             rootless: false,
+            permission_fallback: false,
         })
     }
 
@@ -104,8 +109,26 @@ impl Manager {
     /// hierarchy is often read-only, so a permission error while creating
     /// the cgroup is non-fatal and leaves the process in its parent cgroup.
     /// Failing to join a cgroup that exists is still an error, as in runc.
+    ///
+    /// Device rules are best effort in a rootless environment, as in runc:
+    /// loading the eBPF device filter is not permitted there.
+    ///
+    /// This also sets the permission fallback; call
+    /// [`with_permission_fallback`](Self::with_permission_fallback) after it
+    /// to decide the two separately.
     pub fn with_rootless(mut self, rootless: bool) -> Self {
         self.rootless = rootless;
+        self.permission_fallback = rootless;
+        self
+    }
+
+    /// Sets whether a permission error while creating the cgroup is tolerated,
+    /// leaving the process in its parent cgroup.
+    ///
+    /// Unlike [`with_rootless`](Self::with_rootless), this leaves the rootless
+    /// state as it is.
+    pub fn with_permission_fallback(mut self, tolerate: bool) -> Self {
+        self.permission_fallback = tolerate;
         self
     }
 
@@ -148,7 +171,7 @@ impl Manager {
 
                 // in container-in-container environments these paths are often read-only
                 // we do not error here—rather we continue in a best effort
-                Err(err) if self.rootless && Self::is_permission_error(&err) => {
+                Err(err) if self.permission_fallback && Self::is_permission_error(&err) => {
                     tracing::debug!(
                         "rootless cgroup: cannot create {current_path:?}: {err}; \
                          leaving process in its parent cgroup"
@@ -234,7 +257,19 @@ impl CgroupManager for Manager {
         }
 
         #[cfg(feature = "cgroupsv2_devices")]
-        Devices::apply(controller_opt, &self.full_path)?;
+        match Devices::apply(controller_opt, &self.full_path) {
+            Ok(()) => {}
+            // Like runc, treat device rules as best effort in rootless mode instead of
+            // failing the container.
+            Err(err) if self.rootless => {
+                tracing::warn!(
+                    "rootless cgroup: cannot apply device rules to {:?}: {err}; \
+                     skipping device cgroup",
+                    self.full_path
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         for pseudoctlr in PSEUDO_CONTROLLER_TYPES {
             if let PseudoControllerType::Unified = pseudoctlr {
@@ -331,6 +366,8 @@ impl CgroupManager for Manager {
 #[cfg(test)]
 mod tests {
     use oci_spec::runtime::LinuxResources;
+    #[cfg(feature = "cgroupsv2_devices")]
+    use serial_test::serial;
 
     use super::*;
     use crate::test::set_fixture;
@@ -483,6 +520,99 @@ mod tests {
         let result = manager.add_task(Pid::from_raw(1));
 
         assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn test_rootless_add_task_fails_on_cgroup_it_cannot_create_without_fallback() {
+        // root ignores the directory mode
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        set_fixture(tmp.path(), util::CGROUP_CONTROLLERS, "").expect("set cgroup.controllers");
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o555)).expect("chmod root");
+
+        let manager = Manager::new(tmp.path().to_path_buf(), PathBuf::from("/child"))
+            .expect("create manager")
+            .with_rootless(true)
+            .with_permission_fallback(false);
+        let result = manager.add_task(Pid::from_raw(1));
+
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).expect("chmod root");
+        assert!(
+            matches!(
+                result,
+                Err(V2ManagerError::WrappedIo(WrappedIoError::CreateDir { .. }))
+            ),
+            "{result:?}"
+        );
+    }
+
+    // Applies the default resources while the kernel refuses to load the device program,
+    // as it does for a rootless container.
+    #[cfg(feature = "cgroupsv2_devices")]
+    fn apply_without_bpf_permission<M: CgroupManager>(manager: &M) -> Result<(), M::Error> {
+        use crate::v2::devices::bpf::{BpfError, mock_prog};
+
+        let bump_memlock_rlimit = mock_prog::bump_memlock_rlimit_context();
+        let load = mock_prog::load_context();
+        bump_memlock_rlimit.expect().once().returning(|| Ok(()));
+        load.expect()
+            .once()
+            .returning(|_, _| Err(BpfError::Errno(errno::Errno(libc::EPERM))));
+
+        manager.apply(&opt(&LinuxResources::default()))
+    }
+
+    #[test]
+    #[cfg(feature = "cgroupsv2_devices")]
+    #[serial(bpf)] // mock contexts are shared
+    fn test_apply_fails_on_device_rules_it_cannot_apply() {
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        set_fixture(tmp.path(), util::CGROUP_CONTROLLERS, "").expect("set cgroup.controllers");
+
+        let manager =
+            Manager::new(tmp.path().to_path_buf(), PathBuf::from("/")).expect("create manager");
+        let result = apply_without_bpf_permission(&manager);
+
+        assert!(
+            matches!(result, Err(V2ManagerError::DevicesController(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "cgroupsv2_devices")]
+    #[serial(bpf)] // mock contexts are shared
+    fn test_rootless_apply_tolerates_device_rules_it_cannot_apply() {
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        set_fixture(tmp.path(), util::CGROUP_CONTROLLERS, "").expect("set cgroup.controllers");
+
+        let manager = Manager::new(tmp.path().to_path_buf(), PathBuf::from("/"))
+            .expect("create manager")
+            .with_rootless(true);
+        let result = apply_without_bpf_permission(&manager);
+
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    #[cfg(feature = "cgroupsv2_devices")]
+    #[serial(bpf)] // mock contexts are shared
+    fn test_rootless_apply_tolerates_device_rules_without_permission_fallback() {
+        // libcontainer turns the permission fallback off for a rootless container whose
+        // spec names a cgroup, as podman's does; the device rules stay best effort
+        let tmp = tempfile::tempdir().expect("create temp directory for test");
+        set_fixture(tmp.path(), util::CGROUP_CONTROLLERS, "").expect("set cgroup.controllers");
+
+        let manager = Manager::new(tmp.path().to_path_buf(), PathBuf::from("/"))
+            .expect("create manager")
+            .any()
+            .with_rootless(true)
+            .with_permission_fallback(false);
+        let result = apply_without_bpf_permission(&manager);
+
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]
