@@ -91,6 +91,14 @@ impl ContainerBuilderImpl {
     }
 
     fn run_container(&mut self) -> Result<(Pid, Option<OwnedFd>), LibcontainerError> {
+        // Read LISTEN_FDS in the parent. The intermediate process clears
+        // the host environment before cloning init.
+        let mut spec = Rc::clone(&self.spec);
+        let preserve_fds = match std::env::var_os("LISTEN_FDS") {
+            Some(value) => setup_socket_activation(&mut spec, self.preserve_fds, &value)?,
+            None => self.preserve_fds,
+        };
+
         let linux = self.spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
         let mut final_cgroups_path = self.cgroup_path.clone();
 
@@ -173,11 +181,11 @@ impl ContainerBuilderImpl {
         let container_args = ContainerArgs {
             container_type: self.container_type,
             syscall: self.syscall,
-            spec: Rc::clone(&self.spec),
+            spec,
             rootfs: self.rootfs.to_owned(),
             console_socket: self.console_socket.as_ref().map(|c| c.as_raw_fd()),
             notify_listener,
-            preserve_fds: self.preserve_fds,
+            preserve_fds,
             container: self.container.to_owned(),
             user_ns_config: self.user_ns_config.to_owned(),
             cgroup_config,
@@ -269,6 +277,37 @@ impl ContainerBuilderImpl {
     }
 }
 
+// Socket activation takes precedence over the spec, just as it did in init.
+// Only change the spec passed to the child, leaving the caller's copy intact.
+fn setup_socket_activation(
+    spec: &mut Rc<Spec>,
+    preserve_fds: i32,
+    value: &std::ffi::OsStr,
+) -> Result<i32, LibcontainerError> {
+    let count = match value.to_str().and_then(|s| s.parse::<i32>().ok()) {
+        Some(0) => return Ok(preserve_fds),
+        Some(n) if n > 0 => n,
+        _ => {
+            tracing::warn!("Ignoring invalid LISTEN_FDS");
+            return Ok(preserve_fds);
+        }
+    };
+    // close_range starts after the three standard descriptors.
+    let total = preserve_fds
+        .checked_add(count)
+        .filter(|&n| n <= i32::MAX - 3)
+        .ok_or_else(|| LibcontainerError::Other("too many preserved file descriptors".into()))?;
+    let process = Rc::make_mut(spec)
+        .process_mut()
+        .as_mut()
+        .ok_or(MissingSpecError::Process)?;
+    let env = process.env_mut().get_or_insert_default();
+    env.retain(|v| !v.starts_with("LISTEN_FDS=") && !v.starts_with("LISTEN_PID="));
+    env.push(format!("LISTEN_FDS={count}"));
+    env.push("LISTEN_PID=1".into());
+    Ok(total)
+}
+
 /// Returns true if we join an existing namespace, like runc's check.
 fn joins_existing_namespaces(linux: &Linux) -> bool {
     linux
@@ -284,7 +323,43 @@ mod tests {
 
     use oci_spec::runtime::{Linux, LinuxNamespace, LinuxNamespaceBuilder, LinuxNamespaceType};
 
-    use super::joins_existing_namespaces;
+    use super::{Rc, Spec, joins_existing_namespaces, setup_socket_activation};
+
+    #[test]
+    fn socket_activation_preserves_extra_fds_and_overrides_spec() {
+        let mut spec = Spec::default();
+        spec.process_mut().as_mut().unwrap().set_env(Some(vec![
+            "KEEP=value".into(),
+            "LISTEN_FDS=9".into(),
+            "LISTEN_PID=42".into(),
+        ]));
+        let original = Rc::new(spec);
+        let mut child = Rc::clone(&original);
+        assert_eq!(
+            setup_socket_activation(&mut child, 1, "2".as_ref()).unwrap(),
+            3
+        );
+        let env = child.process().as_ref().unwrap().env().as_ref().unwrap();
+        assert_eq!(env, &["KEEP=value", "LISTEN_FDS=2", "LISTEN_PID=1"]);
+        assert_eq!(
+            original.process().as_ref().unwrap().env().as_ref().unwrap()[1],
+            "LISTEN_FDS=9"
+        );
+    }
+
+    #[test]
+    fn inactive_socket_activation_leaves_spec_and_fds_alone() {
+        let original = Rc::new(Spec::default());
+        let mut child = Rc::clone(&original);
+        for value in ["0", "-1", "invalid"] {
+            assert_eq!(
+                setup_socket_activation(&mut child, 1, value.as_ref()).unwrap(),
+                1
+            );
+        }
+        assert!(setup_socket_activation(&mut child, 1, "2147483647".as_ref()).is_err());
+        assert!(Rc::ptr_eq(&child, &original));
+    }
 
     fn new_namespace(typ: LinuxNamespaceType) -> LinuxNamespace {
         LinuxNamespaceBuilder::default().typ(typ).build().unwrap()
