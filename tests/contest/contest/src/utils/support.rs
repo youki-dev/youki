@@ -93,6 +93,24 @@ pub fn is_runtime_youki() -> bool {
     }
 }
 
+/// Name of the checkpoint command, which youki has not made available as `checkpoint` yet.
+pub fn checkpoint_command() -> &'static str {
+    if is_runtime_youki() {
+        "checkpointt"
+    } else {
+        "checkpoint"
+    }
+}
+
+/// Name of the restore command, which youki has not made available as `restore` yet.
+pub fn restore_command() -> &'static str {
+    if is_runtime_youki() {
+        "restoret"
+    } else {
+        "restore"
+    }
+}
+
 pub fn wait_for_file_content(
     file_path: &PathBuf,
     expected_content: &str,

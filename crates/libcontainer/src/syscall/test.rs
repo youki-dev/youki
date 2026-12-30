@@ -738,6 +738,15 @@ impl TestHelperSyscall {
             .collect::<Vec<Gid>>()
     }
 
+    pub fn get_groups_calls(&self) -> Vec<Vec<Gid>> {
+        self.mocks
+            .fetch(ArgName::Groups)
+            .values
+            .iter()
+            .map(|x| x.downcast_ref::<Vec<Gid>>().unwrap().clone())
+            .collect()
+    }
+
     pub fn get_io_priority_args(&self) -> Vec<IoPriorityArgs> {
         self.mocks
             .fetch(ArgName::IoPriority)

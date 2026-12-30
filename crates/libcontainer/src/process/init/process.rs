@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
@@ -15,6 +16,7 @@ use oci_spec::runtime::{
     IOPriorityClass, LinuxIOPriority, LinuxNamespaceType, LinuxNetDevice, LinuxPersonalityDomain,
     LinuxSchedulerFlag, LinuxSchedulerPolicy, Scheduler, Spec, User,
 };
+use pathrs::Root;
 use pathrs::flags::OpenFlags;
 use pathrs::procfs::{ProcfsBase, ProcfsHandle, ProcfsHandleBuilder};
 
@@ -30,8 +32,9 @@ use crate::network::network_device::{resolve_device_name, setup_addresses_in_net
 use crate::network::wrapper::create_network_client;
 use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::{channel, memory_policy};
-use crate::rootfs::RootFS;
 use crate::rootfs::device::{open_device_fd, verify_dev_null};
+use crate::rootfs::utils::mkdir_all;
+use crate::rootfs::{PendingReadonly, RootFS};
 #[cfg(feature = "libseccomp")]
 use crate::seccomp;
 use crate::syscall::{Syscall, SyscallError, linux};
@@ -85,11 +88,12 @@ pub fn container_init_process(
         })?;
     }
 
+    let mut pending_readonly = PendingReadonly::default();
     if matches!(args.container_type, ContainerType::InitContainer) {
         let in_user_ns = utils::is_in_new_userns().map_err(InitProcessError::Io)?;
         let bind_service = ctx.ns.get(LinuxNamespaceType::User)?.is_some() || in_user_ns;
         let rootfs = RootFS::new();
-        rootfs
+        pending_readonly = rootfs
             .prepare_rootfs(
                 ctx.spec,
                 ctx.rootfs,
@@ -148,6 +152,8 @@ pub fn container_init_process(
         if let Some(kernel_params) = ctx.linux.sysctl() {
             sysctl(kernel_params)?;
         }
+
+        create_cwd(ctx.process.cwd())?;
     }
 
     // Setup console AFTER reopen_dev_null (for init) or at start (for exec).
@@ -176,6 +182,15 @@ pub fn container_init_process(
     } else {
         None
     };
+
+    // Read-only tmpfs and /dev mounts stay writable up to here, as the console setup above
+    // still mounts /dev/console.
+    pending_readonly
+        .make_readonly(ctx.syscall.as_ref())
+        .map_err(|err| {
+            tracing::error!(?err, "failed to make mounts read-only");
+            InitProcessError::RootFS(err)
+        })?;
 
     if let Some(personality) = ctx.linux.personality() {
         if let Some(flags) = personality.flags() {
@@ -535,7 +550,7 @@ fn sysctl(kernel_params: &HashMap<String, String>) -> Result<()> {
             kernel_param
         );
 
-        let subpath = sys.join(kernel_param.replace('.', "/"));
+        let subpath = sys.join(utils::normalize_sysctl_name(kernel_param, '/'));
         let mut f = procfs.open(
             ProcfsBase::ProcRoot,
             subpath,
@@ -628,22 +643,10 @@ fn masked_paths(
 
         if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
             // Destination is a directory, mount a read-only tmpfs over the top of it.
-            let label = match mount_label {
-                Some(l) => format!("context=\"{l}\""),
-                None => "".to_string(),
-            };
-            syscall
-                .mount(
-                    Some(Path::new("tmpfs")),
-                    path,
-                    Some("tmpfs"),
-                    MsFlags::MS_RDONLY,
-                    Some(label.as_str()),
-                )
-                .map_err(|err| {
-                    tracing::error!(?path, ?err, "failed to mount path as masked using tempfs");
-                    InitProcessError::MountPathMasked(err)
-                })?;
+            mount_masked_tmpfs(mount_label.as_deref(), &target, syscall).map_err(|err| {
+                tracing::error!(?path, ?err, "failed to mount path as masked using tmpfs");
+                InitProcessError::MountPathMasked(err)
+            })?;
         } else {
             // Destination is a file, bind mount /dev/null over the top of it.
             mount_dev_null(&dev_null_fd, &target, syscall).map_err(|err| {
@@ -673,6 +676,56 @@ fn mount_dev_null(
         (libc::OPEN_TREE_CLOEXEC as libc::c_uint)
             | (libc::OPEN_TREE_CLONE as libc::c_uint)
             | (libc::AT_EMPTY_PATH as libc::c_uint),
+    )?;
+    syscall.move_mount(
+        mount_fd.as_fd(),
+        None,
+        target.as_fd(),
+        None,
+        linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+    )
+}
+
+// Mounts a read-only tmpfs on the directory that target refers to.
+fn mount_masked_tmpfs(
+    mount_label: Option<&str>,
+    target: &OwnedFd,
+    syscall: &dyn Syscall,
+) -> std::result::Result<(), SyscallError> {
+    let fs_fd = syscall.fsopen(Some("tmpfs"), libc::FSOPEN_CLOEXEC)?;
+    let set_string = |key, value| {
+        syscall.fsconfig(
+            fs_fd.as_fd(),
+            linux::FSCONFIG_SET_STRING as u32,
+            Some(key),
+            Some(value),
+            0,
+        )
+    };
+    set_string("source", "tmpfs")?;
+    if let Some(label) = mount_label {
+        // Unlike in the data of mount(2), the label is not quoted: a comma in it
+        // does not separate options here.
+        set_string("context", label)?;
+    }
+    syscall.fsconfig(
+        fs_fd.as_fd(),
+        linux::FSCONFIG_SET_FLAG as u32,
+        Some("ro"),
+        None,
+        0,
+    )?;
+    syscall.fsconfig(
+        fs_fd.as_fd(),
+        linux::FSCONFIG_CMD_CREATE as u32,
+        None,
+        None,
+        0,
+    )?;
+    let mount_fd = syscall.fsmount(
+        fs_fd.as_fd(),
+        libc::FSMOUNT_CLOEXEC,
+        Some(linux::MOUNT_ATTR_RDONLY),
     )?;
     syscall.move_mount(
         mount_fd.as_fd(),
@@ -868,58 +921,67 @@ fn do_pivot_root(
 // We already have checked during validation if the specified supplemental groups fall into
 // the range that are specified in the gid mapping and bail out early if they do not.
 //
-// Privileged user starting a normal container: Just add the supplementary groups.
+// Privileged user starting a normal container: The list from the spec is set as is,
+// and an empty list drops the caller's supplementary groups.
 //
 fn set_supplementary_gids(
     user: &User,
     user_ns_config: &Option<UserNamespaceConfig>,
     syscall: &dyn Syscall,
 ) -> Result<()> {
-    if let Some(additional_gids) = user.additional_gids() {
-        if additional_gids.is_empty() {
-            return Ok(());
-        }
-
-        let mut setgroups = String::new();
-        ProcfsHandle::new()?
-            .open(ProcfsBase::ProcSelf, "setgroups", OpenFlags::O_RDONLY)?
-            .read_to_string(&mut setgroups)
-            .map_err(|err| {
+    let mut setgroups = String::new();
+    match ProcfsHandle::new()?.open(ProcfsBase::ProcSelf, "setgroups", OpenFlags::O_RDONLY) {
+        Ok(mut handle) => {
+            handle.read_to_string(&mut setgroups).map_err(|err| {
                 tracing::error!(?err, "failed to read setgroups");
                 InitProcessError::Io(err)
             })?;
-
-        if setgroups.trim() == "deny" {
-            tracing::error!("cannot set supplementary gids, setgroup is disabled");
-            return Err(InitProcessError::SetGroupDisabled);
         }
-
-        let gids: Vec<Gid> = additional_gids
-            .iter()
-            .map(|gid| Gid::from_raw(*gid))
-            .collect();
-
-        match user_ns_config {
-            Some(r) if r.privileged => {
-                syscall.set_groups(&gids).map_err(|err| {
-                    tracing::error!(?err, ?gids, "failed to set privileged supplementary gids");
-                    InitProcessError::SyscallOther(err)
-                })?;
-            }
-            None => {
-                syscall.set_groups(&gids).map_err(|err| {
-                    tracing::error!(?err, ?gids, "failed to set unprivileged supplementary gids");
-                    InitProcessError::SyscallOther(err)
-                })?;
-            }
-            // this should have been detected during validation
-            _ => unreachable!(
-                "unprivileged users cannot set supplementary gids in containers with new user namespace"
-            ),
-        }
+        // A missing file means setgroups is allowed, as in runc.
+        Err(err) if err.kind() == pathrs::error::ErrorKind::OsError(Some(libc::ENOENT)) => {}
+        Err(err) => return Err(err.into()),
     }
 
-    Ok(())
+    set_supplementary_gids_with_setgroups(user, &setgroups, user_ns_config, syscall)
+}
+
+fn set_supplementary_gids_with_setgroups(
+    user: &User,
+    setgroups: &str,
+    user_ns_config: &Option<UserNamespaceConfig>,
+    syscall: &dyn Syscall,
+) -> Result<()> {
+    let gids: Vec<Gid> = user
+        .additional_gids()
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|gid| Gid::from_raw(*gid))
+        .collect();
+
+    if setgroups.trim() == "deny" {
+        if gids.is_empty() {
+            return Ok(());
+        }
+        tracing::error!("cannot set supplementary gids, setgroup is disabled");
+        return Err(InitProcessError::SetGroupDisabled);
+    }
+
+    match user_ns_config {
+        Some(r) if !r.privileged => {
+            if gids.is_empty() {
+                return Ok(());
+            }
+            // this should have been detected during validation
+            unreachable!(
+                "unprivileged users cannot set supplementary gids in containers with new user namespace"
+            )
+        }
+        _ => syscall.set_groups(&gids).map_err(|err| {
+            tracing::error!(?err, ?gids, "failed to set supplementary gids");
+            InitProcessError::SyscallOther(err)
+        }),
+    }
 }
 
 /// set_io_priority set io priority
@@ -1103,6 +1165,26 @@ fn configure_container_network_devices(
     Ok(())
 }
 
+// Creates the cwd of the container process if it does not exist, as runc and crun do.
+// This must run after pivot_root, so that the path is resolved inside the container,
+// and before the rootfs is made read-only.
+fn create_cwd(cwd: &Path) -> Result<()> {
+    // Without a mount namespace, a relative path is resolved outside of the rootfs.
+    if !cwd.is_absolute() {
+        return Ok(());
+    }
+
+    // pathrs does not follow magic links, which can lead out of the rootfs even after
+    // pivot_root.
+    let root = Root::open("/")?;
+    if let Err(err) = mkdir_all(&root, cwd, &fs::Permissions::from_mode(0o755)) {
+        // The cwd may still be usable, e.g. if only the container user can reach it. The
+        // chdir before or after setting up the user reports the error if it is not.
+        tracing::debug!(?err, ?cwd, "failed to create cwd");
+    }
+    Ok(())
+}
+
 // verifyCwd ensures that the current directory is actually inside the mount
 // namespace root of the current process.
 // Please refer to https://github.com/opencontainers/runc/security/advisories/GHSA-xr7r-f8xq-vfvv for more details.
@@ -1159,6 +1241,68 @@ mod tests {
     use super::*;
     use crate::syscall::syscall::create_syscall;
     use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
+
+    #[test]
+    fn test_create_cwd_without_access() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let private = tmp.path().join("private");
+        let dir = private.join("dir");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(&dir)?;
+        std::os::unix::fs::symlink(&dir, &link)?;
+
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+        let results = [create_cwd(&dir), create_cwd(&link)];
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_ignores_relative_path() -> Result<()> {
+        // Relative to the directory the tests run in, which stands for the host here.
+        let relative = Path::new("youki-relative-cwd/dir");
+        create_cwd(relative)?;
+        let created = relative.exists();
+        // Do not leave it behind, or the next run fails as well.
+        let _ = fs::remove_dir_all("youki-relative-cwd");
+        assert!(!created);
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_creates_missing_parents() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, tmp.path().join("link"))?;
+
+        create_cwd(&tmp.path().join("a/b"))?;
+        create_cwd(&tmp.path().join("link/c"))?;
+        assert!(tmp.path().join("a/b").is_dir());
+        assert!(target.join("c").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_cwd_does_not_follow_magic_links() -> Result<()> {
+        // The directory stands for one outside of the container, which a magic link
+        // can reach even after pivot_root.
+        let outside = tempfile::tempdir()?;
+        let dir = fs::File::open(outside.path())?;
+        let magic = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let tmp = tempfile::tempdir()?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&magic, &link)?;
+
+        create_cwd(&magic.join("direct"))?;
+        create_cwd(&link.join("symlink"))?;
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_reopen_dev_null_keeps_stdout_writable() -> Result<()> {
@@ -1251,71 +1395,75 @@ mod tests {
 
     #[test]
     fn test_set_supplementary_gids() -> Result<()> {
-        // gids additional gids is empty case
-        let user = UserBuilder::default().build().unwrap();
-        assert!(set_supplementary_gids(&user, &None, create_syscall().as_ref()).is_ok());
-
+        let privileged_ns = UserNamespaceConfig {
+            privileged: true,
+            ..Default::default()
+        };
         let tests = vec![
+            (None, "allow\n", None, true, vec![vec![]]),
+            (Some(vec![]), "allow\n", None, true, vec![vec![]]),
+            // An empty setgroups string stands in for a missing file.
+            (None, "", None, true, vec![vec![]]),
+            (None, "deny\n", None, true, vec![]),
+            (Some(vec![33, 34]), "deny\n", None, false, vec![]),
             (
-                UserBuilder::default()
-                    .additional_gids(vec![33, 34])
-                    .build()?,
-                None::<UserNamespaceConfig>,
-                vec![Gid::from_raw(33), Gid::from_raw(34)],
-            ),
-            // unreachable case
-            (
-                UserBuilder::default().build()?,
+                None,
+                "allow\n",
                 Some(UserNamespaceConfig::default()),
+                true,
                 vec![],
             ),
             (
-                UserBuilder::default()
-                    .additional_gids(vec![37, 38])
-                    .build()?,
-                Some(UserNamespaceConfig {
-                    privileged: true,
-                    gid_mappings: None,
-                    newgidmap: None,
-                    newuidmap: None,
-                    uid_mappings: None,
-                    user_namespace: None,
-                    ..Default::default()
-                }),
-                vec![Gid::from_raw(37), Gid::from_raw(38)],
+                Some(vec![33, 34]),
+                "allow\n",
+                None,
+                true,
+                vec![vec![Gid::from_raw(33), Gid::from_raw(34)]],
             ),
             (
-                UserBuilder::default()
-                    .additional_gids(vec![33, 34, 34])
-                    .build()?,
-                None::<UserNamespaceConfig>,
-                vec![Gid::from_raw(33), Gid::from_raw(34), Gid::from_raw(34)],
+                Some(vec![37, 38]),
+                "allow\n",
+                Some(privileged_ns),
+                true,
+                vec![vec![Gid::from_raw(37), Gid::from_raw(38)]],
+            ),
+            (
+                Some(vec![33, 34, 34]),
+                "allow\n",
+                None,
+                true,
+                vec![vec![
+                    Gid::from_raw(33),
+                    Gid::from_raw(34),
+                    Gid::from_raw(34),
+                ]],
             ),
         ];
-        for (user, ns_config, want) in tests.into_iter() {
-            let syscall = create_syscall();
-            let result = set_supplementary_gids(&user, &ns_config, syscall.as_ref());
-            match fs::read_to_string("/proc/self/setgroups")?.trim() {
-                "deny" => {
-                    assert!(result.is_err());
-                }
-                "allow" => {
-                    assert!(result.is_ok());
-                    let got = syscall
-                        .as_any()
-                        .downcast_ref::<TestHelperSyscall>()
-                        .unwrap()
-                        .get_groups_args();
-                    // set set_supplementary_gids uses hashset internally
-                    // so we cannot be sure of the order, hence compare the
-                    // length and includes
-                    assert_eq!(want.len(), got.len());
-                    for gid in &want {
-                        assert!(got.contains(gid));
-                    }
-                }
-                _ => unreachable!("setgroups value unknown"),
+
+        for (additional_gids, setgroups, ns_config, expect_ok, want_calls) in tests {
+            let mut builder = UserBuilder::default();
+            if let Some(gids) = additional_gids {
+                builder = builder.additional_gids(gids);
             }
+            let user = builder.build()?;
+            let syscall = create_syscall();
+            let result = set_supplementary_gids_with_setgroups(
+                &user,
+                setgroups,
+                &ns_config,
+                syscall.as_ref(),
+            );
+            if expect_ok {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(InitProcessError::SetGroupDisabled)));
+            }
+            let got_calls = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap()
+                .get_groups_calls();
+            assert_eq!(want_calls, got_calls);
         }
         Ok(())
     }
@@ -1465,58 +1613,103 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_masked_path_is_file_with_no_label() {
-        let syscall = create_syscall();
-        let mocks = syscall
-            .as_any()
-            .downcast_ref::<TestHelperSyscall>()
-            .unwrap();
-        mocks.set_ret_err(ArgName::MoveMount, || {
-            Err(SyscallError::Nix(nix::errno::Errno::ENOTDIR))
-        });
-
-        let paths = vec!["/proc/self".to_string()];
-        assert!(super::masked_paths(&paths, &None, syscall.as_ref()).is_ok());
-
-        let got = mocks.get_mount_args();
-        let want = MountArgs {
-            source: Some(PathBuf::from("tmpfs")),
-            target: PathBuf::from("/proc/self"),
-            fstype: Some("tmpfs".to_string()),
-            flags: MsFlags::MS_RDONLY,
-            data: Some("".to_string()),
-        };
+    // Asserts that a read-only tmpfs was mounted on the fd of target, and that no
+    // path was looked up for it.
+    fn assert_masked_tmpfs(mocks: &TestHelperSyscall, label: Option<&str>, target: &Path) {
+        let got = mocks.get_fsopen_args();
         assert_eq!(1, got.len());
-        assert_eq!(want, got[0]);
+        assert_eq!(Some("tmpfs".to_string()), got[0].fsname);
+
+        let got: Vec<_> = mocks
+            .get_fsconfig_args()
+            .into_iter()
+            .map(|arg| (arg.cmd as u64, arg.key, arg.val))
+            .collect();
+        let string = |key: &str, val: &str| {
+            (
+                linux::FSCONFIG_SET_STRING,
+                Some(key.to_string()),
+                Some(val.to_string()),
+            )
+        };
+        let mut want = vec![string("source", "tmpfs")];
+        want.extend(label.map(|l| string("context", l)));
+        want.push((linux::FSCONFIG_SET_FLAG, Some("ro".to_string()), None));
+        want.push((linux::FSCONFIG_CMD_CREATE, None, None));
+        assert_eq!(want, got);
+
+        let got = mocks.get_fsmount_args();
+        assert_eq!(1, got.len());
+        assert_eq!(Some(linux::MOUNT_ATTR_RDONLY), got[0].attr_flags);
+
+        let got = mocks.get_move_mount_args();
+        assert_eq!(1, got.len());
+        assert_eq!(None, got[0].to_path);
+        assert_eq!(Some(target.to_path_buf()), got[0].to_dirfd_path);
+        assert_eq!(
+            linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+            got[0].flags
+        );
+
+        assert_eq!(0, mocks.get_mount_args().len());
+        assert_eq!(0, mocks.get_open_tree_args().len());
     }
 
     #[test]
-    fn test_masked_path_is_file_with_label() {
-        let syscall = create_syscall();
-        let mocks = syscall
-            .as_any()
-            .downcast_ref::<TestHelperSyscall>()
-            .unwrap();
-        mocks.set_ret_err(ArgName::MoveMount, || {
-            Err(SyscallError::Nix(nix::errno::Errno::ENOTDIR))
-        });
+    fn test_masked_path_is_directory() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = fs::canonicalize(tmp.path())?.join("dir");
+        fs::create_dir(&dir)?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink("dir", &link)?;
 
-        let paths = vec!["/proc/self".to_string()];
-        assert!(
-            super::masked_paths(&paths, &Some("default".to_string()), syscall.as_ref()).is_ok()
-        );
+        // The categories of an MCS label are separated by a comma.
+        let label = "system_u:object_r:container_file_t:s0:c1,c2";
+        for path in [&dir, &link] {
+            for mount_label in [None, Some(label.to_string())] {
+                let syscall = create_syscall();
+                let paths = vec![path.to_string_lossy().to_string()];
+                super::masked_paths(&paths, &mount_label, syscall.as_ref())
+                    .map_err(anyhow::Error::from)?;
 
-        let got = mocks.get_mount_args();
-        let want = MountArgs {
-            source: Some(PathBuf::from("tmpfs")),
-            target: PathBuf::from("/proc/self"),
-            fstype: Some("tmpfs".to_string()),
-            flags: MsFlags::MS_RDONLY,
-            data: Some("context=\"default\"".to_string()),
-        };
-        assert_eq!(1, got.len());
-        assert_eq!(want, got[0]);
+                let mocks = syscall
+                    .as_any()
+                    .downcast_ref::<TestHelperSyscall>()
+                    .unwrap();
+                assert_masked_tmpfs(mocks, mount_label.as_deref(), &dir);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_masked_path_directory_mount_error() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = vec![tmp.path().to_string_lossy().to_string()];
+
+        for name in [
+            ArgName::Fsopen,
+            ArgName::Fsconfig,
+            ArgName::Fsmount,
+            ArgName::MoveMount,
+        ] {
+            let syscall = create_syscall();
+            let mocks = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap();
+            mocks.set_ret_err(name, || Err(SyscallError::Nix(nix::errno::Errno::EPERM)));
+
+            let err = super::masked_paths(&paths, &None, syscall.as_ref()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InitProcessError::MountPathMasked(SyscallError::Nix(nix::errno::Errno::EPERM))
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1531,14 +1724,6 @@ mod tests {
         });
 
         let paths = vec!["/proc/self/exe".to_string()];
-        assert!(super::masked_paths(&paths, &None, syscall.as_ref()).is_err());
-        let got = mocks.get_mount_args();
-        assert_eq!(0, got.len());
-
-        mocks.set_ret_err(ArgName::Mount, || {
-            Err(SyscallError::Nix(nix::errno::Errno::UnknownErrno))
-        });
-        let paths = vec!["/proc/self".to_string()];
         assert!(super::masked_paths(&paths, &None, syscall.as_ref()).is_err());
         let got = mocks.get_mount_args();
         assert_eq!(0, got.len());

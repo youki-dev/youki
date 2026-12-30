@@ -180,6 +180,32 @@ fn check_masked_symlink_to_file() -> TestResult {
     })
 }
 
+fn check_masked_symlink_to_dir() -> TestResult {
+    // A masked path that is a symlink to a directory: the directory it points to
+    // must be masked, not only the symlink.
+    const MASKED_TARGET: &str = "masked-symlink-target-dir";
+    const MASKED_SYMLINK: &str = "masked-symlink-to-dir";
+
+    let root = PathBuf::from("/");
+    let target = root.join(MASKED_TARGET);
+    let mut spec = get_spec(vec![root.join(MASKED_SYMLINK)]);
+    // runtimetest checks the target, which is not in maskedPaths itself.
+    spec.process_mut().as_mut().unwrap().set_args(Some(vec![
+        "runtimetest".to_string(),
+        "masked_paths_symlink".to_string(),
+        target.to_string_lossy().to_string(),
+    ]));
+
+    test_inside_container(&spec, &CreateOptions::default(), &|bundle_path| {
+        // An empty directory looks the same as a masked one, so put a file in it.
+        let dir = bundle_path.join(MASKED_TARGET);
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("secret"), b"secrets")?;
+        std::os::unix::fs::symlink(&target, bundle_path.join(MASKED_SYMLINK))?;
+        Ok(())
+    })
+}
+
 fn test_mode(mode: u32) -> TestResult {
     const MASKED_DEVICE: &str = "masked_device";
 
@@ -241,6 +267,10 @@ pub fn get_linux_masked_paths_tests() -> TestGroup {
         "masked_symlink_to_file",
         Box::new(check_masked_symlink_to_file),
     );
+    let masked_symlink_to_dir_test = Test::new(
+        "masked_symlink_to_dir",
+        Box::new(check_masked_symlink_to_dir),
+    );
     let masked_device_nodes_test =
         Test::new("masked_device_nodes", Box::new(check_masked_device_nodes));
     tg.add(vec![
@@ -248,6 +278,7 @@ pub fn get_linux_masked_paths_tests() -> TestGroup {
         Box::new(masked_rel_paths_test),
         Box::new(masked_symlinks_test),
         Box::new(masked_symlink_to_file_test),
+        Box::new(masked_symlink_to_dir_test),
         Box::new(masked_device_nodes_test),
     ]);
     tg

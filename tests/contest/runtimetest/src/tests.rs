@@ -1075,7 +1075,13 @@ pub fn validate_process_user(spec: &Spec) {
         eprintln!("error due to gid want {}, got {}", expected_gid, gid)
     }
 
-    if let Err(e) = validate_additional_gids(process.user().additional_gids().as_ref().unwrap()) {
+    if let Err(e) = validate_additional_gids(
+        process
+            .user()
+            .additional_gids()
+            .as_deref()
+            .unwrap_or_default(),
+    ) {
         eprintln!("error additional gids {e}");
     }
 
@@ -1088,7 +1094,7 @@ pub fn validate_process_user(spec: &Spec) {
 }
 
 // validate_additional_gids function is used to validate additional groups of user
-fn validate_additional_gids(expected_gids: &Vec<u32>) -> Result<()> {
+fn validate_additional_gids(expected_gids: &[u32]) -> Result<()> {
     let current_gids = getgroups().unwrap();
 
     if expected_gids.len() != current_gids.len() {
@@ -1291,7 +1297,7 @@ pub fn validate_masked_paths(spec: &Spec) {
 }
 
 // The masked paths are symlinks, and the last argument of the process is the
-// file they point to, which must be masked too.
+// file or directory they point to, which must be masked too.
 pub fn validate_masked_paths_symlink(spec: &Spec) {
     validate_masked_paths(spec);
 
@@ -1304,6 +1310,17 @@ pub fn validate_masked_paths_symlink(spec: &Spec) {
         Ok(false) => { /* This is expected */ }
         Err(e) => {
             eprintln!("in masked paths, error in testing read access for path {target:?} : {e:?}")
+        }
+    }
+
+    // A directory is masked with a read-only tmpfs. A file is masked with /dev/null,
+    // which stays writable.
+    if target.is_dir() {
+        match test_dir_write_access(args.last().unwrap()) {
+            Err(e) if e.raw_os_error() == Some(libc::EROFS) => { /* This is expected */ }
+            res => eprintln!(
+                "in masked paths, expected writing to {target:?} to fail with EROFS, got {res:?}"
+            ),
         }
     }
 }
@@ -1843,6 +1860,51 @@ pub fn validate_tmpfs(spec: &Spec) {
             }
         }
         Err(e) => eprintln!("stat {dest:?}: {e}"),
+    }
+}
+
+/// Checks in mountinfo that every tmpfs in the spec is read-only or writable as its "ro"
+/// option says.
+pub fn validate_tmpfs_readonly(spec: &Spec) {
+    let mounts = spec.mounts().as_deref().unwrap_or_default();
+    let mountinfo: Vec<MountInfo> = match Process::myself().and_then(|p| p.mountinfo()) {
+        std::result::Result::Ok(mi) => mi.into_iter().collect(),
+        Err(e) => {
+            eprintln!("failed to read mountinfo: {e}");
+            return;
+        }
+    };
+
+    for (i, mount) in mounts.iter().enumerate() {
+        if mount.typ().as_deref() != Some("tmpfs") {
+            continue;
+        }
+        let dest = mount.destination();
+        let readonly = mount
+            .options()
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|o| o == "ro");
+
+        // Mounts stacked on the same destination are listed in mountinfo in the order they
+        // were mounted, so the n-th spec mount on a destination is the n-th entry for it.
+        let nth = mounts[..i]
+            .iter()
+            .filter(|m| m.destination() == dest)
+            .count();
+        match mountinfo.iter().filter(|m| m.mount_point == *dest).nth(nth) {
+            // A mount refuses writes if either the mount or its superblock is read-only.
+            Some(info)
+                if (info.mount_options.contains_key("ro")
+                    || info.super_options.contains_key("ro"))
+                    == readonly => {}
+            Some(info) => eprintln!(
+                "mount #{nth} on {dest:?} has options {:?} and super options {:?}, expected readonly={readonly}",
+                info.mount_options, info.super_options
+            ),
+            None => eprintln!("mount #{nth} on {dest:?} not found in mountinfo"),
+        }
     }
 }
 
