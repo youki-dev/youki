@@ -157,8 +157,8 @@ fn process_sigpipe_test() -> TestResult {
 }
 
 // The seccomp profile does not allow changing the action of SIGPIPE, so the runtime must
-// do that before it applies the profile.
-fn process_sigpipe_seccomp_test() -> TestResult {
+// do that before it applies the profile. When it applies it depends on noNewPrivileges.
+fn process_sigpipe_seccomp_test(no_new_privileges: bool) -> TestResult {
     let mut spec = test_result!(create_sigpipe_spec());
     let seccomp = LinuxSeccompBuilder::default()
         .default_action(LinuxSeccompAction::ScmpActAllow)
@@ -181,6 +181,9 @@ fn process_sigpipe_seccomp_test() -> TestResult {
         .unwrap();
     let linux = LinuxBuilder::default().seccomp(seccomp).build().unwrap();
     spec.set_linux(Some(linux));
+    let mut process = spec.process().clone().unwrap();
+    process.set_no_new_privileges(Some(no_new_privileges));
+    spec.set_process(Some(process));
 
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
@@ -200,7 +203,11 @@ pub fn get_process_test() -> TestGroup {
     let sigpipe_test = Test::new("process_sigpipe_test", Box::new(process_sigpipe_test));
     let sigpipe_seccomp_test = Test::new(
         "process_sigpipe_seccomp_test",
-        Box::new(process_sigpipe_seccomp_test),
+        Box::new(|| process_sigpipe_seccomp_test(false)),
+    );
+    let sigpipe_seccomp_no_new_privileges_test = Test::new(
+        "process_sigpipe_seccomp_no_new_privileges_test",
+        Box::new(|| process_sigpipe_seccomp_test(true)),
     );
     process_test_group.add(vec![
         Box::new(test),
@@ -208,6 +215,7 @@ pub fn get_process_test() -> TestGroup {
         Box::new(cwd_missing_test),
         Box::new(sigpipe_test),
         Box::new(sigpipe_seccomp_test),
+        Box::new(sigpipe_seccomp_no_new_privileges_test),
     ]);
 
     process_test_group
