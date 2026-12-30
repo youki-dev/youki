@@ -302,10 +302,18 @@ pub fn initialize_seccomp(seccomp: &LinuxSeccomp) -> Result<Option<io::RawFd>> {
     // the thread must already have the no_new_privs bit set.
     // Ref: https://man7.org/linux/man-pages/man2/seccomp.2.html
     // Ensure unmentioned clone3 returns ENOSYS rather than EPERM so glibc falls back cleanly.
-    let has_clone3 = seccomp.syscalls().iter().flatten().any(|s| s.names().iter().any(|n| n == "clone3"));
-    if !has_clone3 && matches!(default_action, ScmpAction::Errno(_)) {
+    let has_clone3 = seccomp
+        .syscalls()
+        .iter()
+        .flatten()
+        .any(|s| s.names().iter().any(|n| n == "clone3"));
+    if !has_clone3 && matches!(default_action, ScmpAction::Errno(e) if e != libc::ENOSYS) {
         if let Ok(clone3) = ScmpSyscall::from_name("clone3") {
-            let _ = ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3);
+            ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3)
+                .map_err(|err| {
+                    tracing::error!("failed to add seccomp rule: {:?}. Syscall: clone3", &clone3);
+                    SeccompError::AddRule { source: err }
+                })?;
         }
     }
 
