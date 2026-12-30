@@ -13,6 +13,17 @@ use crate::utils::{is_cgroup_v2, is_runtime_runc, test_inside_container};
 
 type SuperOptions = HashMap<String, Option<String>>;
 
+// The mount options of cgroup v2, which a new mount resets. Other options of the mount,
+// such as seclabel from SELinux, stay as they are.
+const CGROUP2_OPTIONS: [&str; 6] = [
+    "nsdelegate",
+    "favordynmods",
+    "memory_localevents",
+    "memory_recursiveprot",
+    "memory_hugetlb_accounting",
+    "pids_localevents",
+];
+
 // The default spec has a cgroup mount.
 fn create_spec() -> Result<Spec> {
     let mut namespaces = get_default_namespaces();
@@ -49,8 +60,8 @@ fn can_check_host_options(before: &SuperOptions) -> bool {
     if !is_cgroup_v2() || is_runtime_runc() {
         return false;
     }
-    // Without any option set, there is nothing that a new mount could reset.
-    before.keys().any(|o| o != "rw" && o != "ro")
+    // Without any of them set, there is nothing that a new mount could reset.
+    before.keys().any(|o| CGROUP2_OPTIONS.contains(&o.as_str()))
 }
 
 // runtimetest checks that its path in /proc/self/cgroup exists in the cgroup mount.
