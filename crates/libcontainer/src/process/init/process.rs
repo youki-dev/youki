@@ -298,6 +298,11 @@ pub fn container_init_process(
         }
     };
 
+    // Must run before set_id, while we still have the privileges to change the owner.
+    for fd in 0..3 {
+        fix_fd_owner(fd, Uid::from_raw(ctx.process.user().uid()));
+    }
+
     set_supplementary_gids(
         ctx.process.user(),
         &args.user_ns_config,
@@ -936,6 +941,20 @@ fn set_supplementary_gids_with_setgroups(
     }
 }
 
+/// Makes the process user the owner of a stdio fd, like runc's fixStdioPermissions.
+fn fix_fd_owner(fd: i32, uid: Uid) {
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+
+    let is_dev_null = match fstat(fd) {
+        Ok(stat) => verify_dev_null(&stat).is_ok(),
+        _ => false,
+    };
+
+    if !is_dev_null {
+        // If this fails, the process can still use the fd.
+        let _ = unistd::fchown(fd, Some(uid), None);
+    }
+}
 /// set_io_priority set io priority
 fn set_io_priority(syscall: &dyn Syscall, io_priority_op: &Option<LinuxIOPriority>) -> Result<()> {
     if let Some(io_priority) = io_priority_op {
@@ -1193,6 +1212,19 @@ mod tests {
     use super::*;
     use crate::syscall::syscall::create_syscall;
     use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
+
+    #[test]
+    fn test_fix_fd_owner() {
+        let me = unistd::geteuid();
+        let other = Uid::from_raw(me.as_raw() + 1);
+        let (pipe, _write) = unistd::pipe().unwrap();
+
+        fix_fd_owner(pipe.as_raw_fd(), other);
+
+        // Only root can change the owner.
+        let expected = if me.is_root() { other } else { me };
+        assert_eq!(fstat(&pipe).unwrap().st_uid, expected.as_raw());
+    }
 
     #[test]
     fn test_create_cwd_without_access() -> Result<()> {
