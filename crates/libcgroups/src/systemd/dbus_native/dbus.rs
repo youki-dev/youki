@@ -34,9 +34,9 @@ const SYSTEMD_PRIVATE_SOCKET: &str = "/run/systemd/private";
 /// This SO_RCVTIMEO approach is youki's equivalent fix.
 const RECV_TIMEOUT_SECS: i64 = 10;
 
-/// How long to wait for the reply to the first message on the systemd private
-/// socket before sending another one. See DbusConnection::sync_after_begin().
-const SYNC_REPLY_TIMEOUT: Duration = Duration::from_millis(10);
+/// How long to wait for a reply on the systemd private socket before sending another
+/// Ping. It doubles after each one. See DbusConnection::sync_after_begin().
+const SYNC_PING_INTERVAL: Duration = Duration::from_millis(10);
 
 const DEVICE_ALLOW: &str = "DeviceAllow";
 
@@ -335,23 +335,35 @@ impl DbusConnection {
     ///
     /// BEGIN has no reply. If systemd reads BEGIN and the message after it in one go, it
     /// keeps that message in its buffer and does not process it until more data arrives.
-    /// So send a Ping, and if it gets no reply in time, send another one to wake systemd up.
+    /// So send Pings until one gets a reply. A delayed systemd may read the second Ping
+    /// together with BEGIN as well, and whether that is enough to wake it up depends on the
+    /// size of its read buffer.
     ///
     /// Every Ping is answered in the end, and all replies are read here. Otherwise the next
     /// call would take a leftover reply as its own.
     fn sync_after_begin(&self) -> Result<()> {
+        let start = Instant::now();
+        let mut interval = SYNC_PING_INTERVAL;
+        let mut next_ping = start + interval;
+        let mut replied = false;
+
         self.send_ping()?;
         let mut pending_replies = 1;
-        let mut deadline = Some(Instant::now() + SYNC_REPLY_TIMEOUT);
 
         while pending_replies > 0 {
-            if let Some(d) = deadline {
-                let left = d.saturating_duration_since(Instant::now());
+            if !replied {
+                let left = next_ping.saturating_duration_since(Instant::now());
                 if left.is_zero() || !self.wait_readable(left)? {
-                    tracing::debug!("no reply to the first ping from systemd, sending another one");
+                    if start.elapsed() >= Duration::from_secs(RECV_TIMEOUT_SECS as u64) {
+                        // Same as a recv() timeout, so that the caller reconnects.
+                        return Err(Errno::EAGAIN.into());
+                    }
+                    tracing::debug!("no reply to ping from systemd, sending another one");
                     self.send_ping()?;
                     pending_replies += 1;
-                    deadline = None;
+                    interval *= 2;
+                    next_ping = Instant::now() + interval;
+                    continue;
                 }
             }
 
@@ -362,6 +374,7 @@ impl DbusConnection {
                 msg.preamble.mtype,
                 MessageType::MethodReturn | MessageType::Error
             ) {
+                replied = true;
                 pending_replies -= 1;
             }
         }
@@ -965,7 +978,8 @@ mod tests {
     }
 
     /// Runs sync_after_begin() against a peer that sends `signals` signals and answers only
-    /// after `pings` pings, then checks that the next call gets its own reply.
+    /// after `pings` pings, then checks that the next call gets its own reply. The peer
+    /// accepts more pings than that, as a slow machine may send them.
     fn check_sync_after_begin(signals: usize, pings: usize) {
         let (client, mut server) = property_test_pair();
         let peer = std::thread::spawn(move || {
@@ -984,10 +998,14 @@ mod tests {
                 write_reply(&mut server, serial);
             }
 
-            let (serial, member) = read_call(&connection);
-            assert_eq!(member, "ResetFailedUnit");
-            write_reply(&mut server, serial);
-            serial
+            loop {
+                let (serial, member) = read_call(&connection);
+                write_reply(&mut server, serial);
+                if member != "Ping" {
+                    assert_eq!(member, "ResetFailedUnit");
+                    return serial;
+                }
+            }
         });
 
         let connection = DbusConnection::for_test(client.into());
@@ -1024,6 +1042,11 @@ mod tests {
     #[test]
     fn test_sync_after_begin_wakes_up_stalled_peer() {
         check_sync_after_begin(0, 2);
+    }
+
+    #[test]
+    fn test_sync_after_begin_keeps_waking_up_stalled_peer() {
+        check_sync_after_begin(0, 4);
     }
 
     #[test]
