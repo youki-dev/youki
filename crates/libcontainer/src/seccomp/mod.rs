@@ -667,4 +667,40 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    #[serial]
+    fn test_seccomp_explicit_clone3_rule_preserved_when_default_errno_ret_absent() -> Result<()> {
+        for expected_errno in [libc::EACCES, libc::EPERM] {
+            let mut seccomp_profile = load_moby_seccomp_without_clone3(None)?;
+            let mut syscalls = seccomp_profile.syscalls().clone().unwrap_or_default();
+            syscalls.push(
+                LinuxSyscallBuilder::default()
+                    .names(vec![String::from("clone3")])
+                    .action(LinuxSeccompAction::ScmpActErrno)
+                    .errno_ret(expected_errno as u32)
+                    .build()?,
+            );
+            seccomp_profile.set_syscalls(Some(syscalls));
+
+            test_utils::test_in_child_process(|| {
+                let _ = prctl::set_no_new_privileges(true);
+                initialize_seccomp(&seccomp_profile).expect("failed to initialize seccomp");
+
+                let ret = unsafe {
+                    libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)
+                };
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if ret != -1 || errno != Some(expected_errno) {
+                    Err(TestCallbackError::Custom(format!(
+                        "expected explicit clone3 rule to return -1 with errno {expected_errno}, got ret={ret}, errno={errno:?}"
+                    )))?;
+                }
+
+                Ok(())
+            })?;
+        }
+
+        Ok(())
+    }
 }
