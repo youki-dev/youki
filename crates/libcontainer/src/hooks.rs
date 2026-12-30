@@ -45,7 +45,7 @@ fn candidate_hook_executables(path: &Path, envs: &HashMap<String, String>) -> Re
     let search_path = envs
         .get("PATH")
         .map(String::as_str)
-        .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        .unwrap_or("/bin:/usr/bin");
     let mut candidates = Vec::new();
     for dir in search_path.split(':') {
         let candidate = if dir.is_empty() {
@@ -123,75 +123,77 @@ fn spawn_hook_without_env_lock(
     )
     .map_err(|e| HookError::CommandExecute(e.into()))?;
 
-    // All allocations and CStrings are prepared above; the forked child only
-    // invokes async-signal-safe syscalls and never touches std::env's lock.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(HookError::CommandExecute(std::io::Error::last_os_error()));
-    }
+    // Prepare /bin/sh fallback arguments before cloning to match glibc execvp
+    // ENOEXEC handling without allocating in the child process.
+    let sh_path = to_cstring(b"/bin/sh")?;
+    let mut sh_argv_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(argv_ptrs.len() + 1);
+    sh_argv_ptrs.push(sh_path.as_ptr());
+    sh_argv_ptrs.push(std::ptr::null());
+    sh_argv_ptrs.extend_from_slice(&argv_ptrs[1..]);
 
-    if pid == 0 {
-        let stdin_r_fd = stdin_r.as_raw_fd();
-        let err_w_fd = err_w.as_raw_fd();
-        let devnull_fd = devnull.as_raw_fd();
-        std::mem::forget(stdin_r);
-        std::mem::forget(stdin_w);
-        std::mem::forget(err_r);
-        std::mem::forget(err_w);
-        std::mem::forget(devnull);
+    let stdin_r_fd = stdin_r.as_raw_fd();
+    let err_w_fd = err_w.as_raw_fd();
+    let devnull_fd = devnull.as_raw_fd();
+    let cwd_ptr = cwd_cstr.as_ref().map(|dir| dir.as_ptr());
 
-        unsafe {
-            let write_err_and_exit = |err: i32| -> ! {
-                let _ = libc::write(
-                    err_w_fd,
-                    err.to_ne_bytes().as_ptr().cast(),
-                    std::mem::size_of::<i32>(),
-                );
-                libc::_exit(127);
-            };
-            if libc::dup2(stdin_r_fd, libc::STDIN_FILENO) < 0 {
+    // Use container_clone instead of libc::fork so inherited pthread_atfork
+    // handlers cannot deadlock on mutexes held by vanished threads.
+    let pid = crate::process::fork::container_clone(Box::new(|| unsafe {
+        let write_err_and_exit = |err: i32| -> ! {
+            let _ = libc::write(
+                err_w_fd,
+                err.to_ne_bytes().as_ptr().cast(),
+                std::mem::size_of::<i32>(),
+            );
+            libc::_exit(127);
+        };
+        if libc::dup2(stdin_r_fd, libc::STDIN_FILENO) < 0 {
+            write_err_and_exit(*libc::__errno_location());
+        }
+        // If stdin_r_fd was already fd 0, dup2(0, 0) preserves O_CLOEXEC.
+        if stdin_r_fd == libc::STDIN_FILENO && libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, 0) < 0
+        {
+            write_err_and_exit(*libc::__errno_location());
+        }
+        if libc::dup2(devnull_fd, libc::STDOUT_FILENO) < 0 {
+            write_err_and_exit(*libc::__errno_location());
+        }
+        if devnull_fd == libc::STDOUT_FILENO
+            && libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0) < 0
+        {
+            write_err_and_exit(*libc::__errno_location());
+        }
+        if let Some(dir_ptr) = cwd_ptr {
+            if libc::chdir(dir_ptr) != 0 {
                 write_err_and_exit(*libc::__errno_location());
             }
-            // If stdin_r_fd was already fd 0, dup2(0, 0) preserves O_CLOEXEC.
-            if stdin_r_fd == libc::STDIN_FILENO
-                && libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, 0) < 0
-            {
-                write_err_and_exit(*libc::__errno_location());
-            }
-            if libc::dup2(devnull_fd, libc::STDOUT_FILENO) < 0 {
-                write_err_and_exit(*libc::__errno_location());
-            }
-            if devnull_fd == libc::STDOUT_FILENO
-                && libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0) < 0
-            {
-                write_err_and_exit(*libc::__errno_location());
-            }
-            if let Some(ref dir) = cwd_cstr {
-                if libc::chdir(dir.as_ptr()) != 0 {
+        }
+        // Restore SIGPIPE to SIG_DFL to match std::process::Command::spawn.
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGPIPE, &sa, std::ptr::null_mut());
+
+        let mut seen_eacces = false;
+        let mut last_err = libc::ENOENT;
+        for &exe_ptr in &candidate_ptrs {
+            libc::execve(exe_ptr, argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            let err = *libc::__errno_location();
+            last_err = err;
+            match err {
+                libc::ENOEXEC => {
+                    sh_argv_ptrs[1] = exe_ptr;
+                    libc::execve(sh_path.as_ptr(), sh_argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                     write_err_and_exit(*libc::__errno_location());
                 }
+                libc::EACCES => seen_eacces = true,
+                libc::ENOENT | libc::ENOTDIR | libc::ESTALE | libc::EPERM => {}
+                _ => write_err_and_exit(err),
             }
-            // Restore SIGPIPE to SIG_DFL to match std::process::Command::spawn.
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGPIPE, &sa, std::ptr::null_mut());
-
-            let mut seen_eacces = false;
-            let mut last_err = libc::ENOENT;
-            for &exe_ptr in &candidate_ptrs {
-                libc::execve(exe_ptr, argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
-                let err = *libc::__errno_location();
-                last_err = err;
-                match err {
-                    libc::EACCES => seen_eacces = true,
-                    libc::ENOENT | libc::ENOTDIR | libc::ESTALE | libc::EPERM => {}
-                    _ => write_err_and_exit(err),
-                }
-            }
-            write_err_and_exit(if seen_eacces { libc::EACCES } else { last_err });
         }
-    }
+        write_err_and_exit(if seen_eacces { libc::EACCES } else { last_err });
+    }))
+    .map_err(|e| HookError::CommandExecute(std::io::Error::other(e)))?;
 
     drop(stdin_r);
     drop(err_w);
@@ -211,7 +213,7 @@ fn spawn_hook_without_env_lock(
     }
     if read_total == err_buf.len() {
         let mut status = 0;
-        waitpid_retry(pid, &mut status, 0);
+        waitpid_retry(pid.as_raw(), &mut status, 0);
         let errno = i32::from_ne_bytes(err_buf);
         return Err(HookError::CommandExecute(
             std::io::Error::from_raw_os_error(errno),
@@ -220,7 +222,7 @@ fn spawn_hook_without_env_lock(
 
     let stdin_file = unsafe { File::from_raw_fd(stdin_w.as_raw_fd()) };
     std::mem::forget(stdin_w);
-    Ok((Pid::from_raw(pid), stdin_file))
+    Ok((pid, stdin_file))
 }
 
 fn wait_for_hook(pid: Pid, timeout_sec: Option<i64>) -> Result<()> {
@@ -659,6 +661,61 @@ mod test {
             hung, 0,
             "run_hooks deadlocked on std::env lock in {hung}/20 forked children"
         );
+    }
+
+    #[test]
+    fn test_candidate_hook_executables_unset_path_uses_glibc_default() -> Result<()> {
+        let envs = HashMap::new();
+        let candidates = candidate_hook_executables(Path::new("myhook"), &envs)?;
+        let as_strs: Vec<&str> = candidates.iter().map(|c| c.to_str().unwrap()).collect();
+        assert_eq!(as_strs, vec!["/bin/myhook", "/usr/bin/myhook"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_hooks_path_enoexec_runs_via_sh() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("no_shebang_hook");
+        fs::write(&script, "exit 0\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let container: Container = Default::default();
+        let hook = HookBuilder::default()
+            .path("no_shebang_hook")
+            .env(vec![format!("PATH={}", dir.path().display())])
+            .build()?;
+        let hooks = Some(vec![hook]);
+
+        run_hooks(hooks.as_ref(), Some(&container.state), None, None, None)?;
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_run_hooks_bypasses_pthread_atfork_handlers() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static ATFORK_CALLED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn prepare() {
+            ATFORK_CALLED.store(true, Ordering::SeqCst);
+        }
+
+        let rc = unsafe { libc::pthread_atfork(Some(prepare), None, None) };
+        assert_eq!(rc, 0, "pthread_atfork registration failed");
+        ATFORK_CALLED.store(false, Ordering::SeqCst);
+
+        let container: Container = Default::default();
+        let hook = HookBuilder::default().path("/bin/true").build()?;
+        let hooks = Some(vec![hook]);
+        run_hooks(hooks.as_ref(), Some(&container.state), None, None, None)?;
+
+        assert!(
+            !ATFORK_CALLED.load(Ordering::SeqCst),
+            "hook spawning invoked pthread_atfork handler"
+        );
+        Ok(())
     }
 
     #[test]
