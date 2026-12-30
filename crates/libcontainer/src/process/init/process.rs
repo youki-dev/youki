@@ -300,9 +300,9 @@ pub fn container_init_process(
 
     // Must run before set_id, while we still have the privileges to change the owner.
     for fd in 0..3 {
-        fix_fd_owner(fd, Uid::from_raw(ctx.process.user().uid()));
+        fix_fd_owner(fd, Uid::from_raw(ctx.process.user().uid()))
+            .map_err(InitProcessError::NixOther)?;
     }
-
     set_supplementary_gids(
         ctx.process.user(),
         &args.user_ns_config,
@@ -942,17 +942,18 @@ fn set_supplementary_gids_with_setgroups(
 }
 
 /// Makes the process user the owner of a stdio fd, like runc's fixStdioPermissions.
-fn fix_fd_owner(fd: i32, uid: Uid) {
+fn fix_fd_owner(fd: i32, uid: Uid) -> nix::Result<()> {
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let stat = fstat(fd)?;
 
-    let skip = match fstat(fd) {
-        Ok(stat) => stat.st_uid == uid.as_raw() || verify_dev_null(&stat).is_ok(),
-        _ => false,
-    };
+    if stat.st_uid == uid.as_raw() || verify_dev_null(&stat).is_ok() {
+        return Ok(());
+    }
 
-    if !skip {
-        // If this fails, the process can still use the fd.
-        let _ = unistd::fchown(fd, Some(uid), None);
+    match unistd::fchown(fd, Some(uid), None) {
+        // We can't change the owner, but the process can still use the fd.
+        Err(nix::Error::EPERM | nix::Error::EROFS) => Ok(()),
+        result => result,
     }
 }
 /// set_io_priority set io priority
@@ -1218,8 +1219,7 @@ mod tests {
         let me = unistd::geteuid();
         let other = Uid::from_raw(me.as_raw() + 1);
         let (pipe, _write) = unistd::pipe().unwrap();
-
-        fix_fd_owner(pipe.as_raw_fd(), other);
+        fix_fd_owner(pipe.as_raw_fd(), other).unwrap();
 
         // Only root can change the owner.
         let expected = if me.is_root() { other } else { me };
