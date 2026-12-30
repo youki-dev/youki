@@ -342,9 +342,9 @@ impl DbusConnection {
     /// Every Ping is answered in the end, and all replies are read here. Otherwise the next
     /// call would take a leftover reply as its own.
     fn sync_after_begin(&self) -> Result<()> {
-        let start = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(RECV_TIMEOUT_SECS as u64);
         let mut interval = SYNC_PING_INTERVAL;
-        let mut next_ping = start + interval;
+        let mut next_ping = Instant::now() + interval;
         let mut replied = false;
 
         self.send_ping()?;
@@ -354,7 +354,7 @@ impl DbusConnection {
             if !replied {
                 let left = next_ping.saturating_duration_since(Instant::now());
                 if left.is_zero() || !self.wait_readable(left)? {
-                    if start.elapsed() >= Duration::from_secs(RECV_TIMEOUT_SECS as u64) {
+                    if Instant::now() >= deadline {
                         // Same as a recv() timeout, so that the caller reconnects.
                         return Err(Errno::EAGAIN.into());
                     }
@@ -362,7 +362,7 @@ impl DbusConnection {
                     self.send_ping()?;
                     pending_replies += 1;
                     interval *= 2;
-                    next_ping = Instant::now() + interval;
+                    next_ping = deadline.min(Instant::now() + interval);
                     continue;
                 }
             }
