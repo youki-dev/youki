@@ -952,7 +952,7 @@ fn fix_fd_owner(fd: i32, uid: Uid) -> nix::Result<()> {
 
     match unistd::fchown(fd, Some(uid), None) {
         // We can't change the owner, but the process can still use the fd.
-        Err(nix::Error::EPERM | nix::Error::EROFS) => Ok(()),
+        Err(nix::Error::EPERM | nix::Error::EROFS | nix::Error::EACCES) => Ok(()),
         result => result,
     }
 }
