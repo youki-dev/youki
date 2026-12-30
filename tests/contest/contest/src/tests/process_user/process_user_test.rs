@@ -59,6 +59,8 @@ fn process_user_test_duplicate_gids() -> TestResult {
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
+// This test and the next one only catch leaked groups if contest itself has
+// supplementary groups. Under sudo it normally has at least GID 0.
 fn process_user_empty_gids_test() -> TestResult {
     let spec = test_result!(create_spec(Some(vec![])));
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
