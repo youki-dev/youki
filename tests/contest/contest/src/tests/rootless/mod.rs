@@ -113,6 +113,30 @@ fn create_start_test() -> TestResult {
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
+// The kernel refuses a new cgroup2 mount in a user namespace that does not own the cgroup
+// namespace, so the runtime has to bind mount the host's hierarchy.
+fn without_cgroup_namespace() -> TestResult {
+    if let Some(reason) = missing_prerequisite() {
+        return TestResult::Skipped(reason.to_string());
+    }
+    if !is_cgroup_v2() {
+        return TestResult::Skipped("needs cgroup v2".to_string());
+    }
+
+    let mut spec = Spec::rootless(geteuid().as_raw(), getegid().as_raw());
+    spec.set_process(Some(test_result!(
+        ProcessBuilder::default()
+            .args(vec!["runtimetest".to_string(), "cgroup_path".to_string()])
+            .build()
+            .context("failed to build process")
+    )));
+    let linux = spec.linux_mut().as_mut().unwrap();
+    let namespaces = linux.namespaces_mut().as_mut().unwrap();
+    namespaces.retain(|ns| ns.typ() != LinuxNamespaceType::Cgroup);
+
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
 fn namespace_access_before_start() -> TestResult {
     if let Some(reason) = missing_prerequisite() {
         return TestResult::Skipped(reason.to_string());
@@ -200,8 +224,13 @@ pub fn get_rootless_test() -> TestGroup {
         "time_offsets_with_subordinate_root_gid",
         Box::new(time_offsets_with_subordinate_root_gid),
     );
+    let without_cgroup_namespace = Test::new(
+        "without_cgroup_namespace",
+        Box::new(without_cgroup_namespace),
+    );
     test_group.add(vec![
         Box::new(test),
+        Box::new(without_cgroup_namespace),
         Box::new(namespace_access),
         Box::new(subordinate_root_gid),
     ]);
