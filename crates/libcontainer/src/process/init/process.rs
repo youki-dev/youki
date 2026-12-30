@@ -643,22 +643,10 @@ fn masked_paths(
 
         if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
             // Destination is a directory, mount a read-only tmpfs over the top of it.
-            let label = match mount_label {
-                Some(l) => format!("context=\"{l}\""),
-                None => "".to_string(),
-            };
-            syscall
-                .mount(
-                    Some(Path::new("tmpfs")),
-                    path,
-                    Some("tmpfs"),
-                    MsFlags::MS_RDONLY,
-                    Some(label.as_str()),
-                )
-                .map_err(|err| {
-                    tracing::error!(?path, ?err, "failed to mount path as masked using tempfs");
-                    InitProcessError::MountPathMasked(err)
-                })?;
+            mount_masked_tmpfs(mount_label.as_deref(), &target, syscall).map_err(|err| {
+                tracing::error!(?path, ?err, "failed to mount path as masked using tmpfs");
+                InitProcessError::MountPathMasked(err)
+            })?;
         } else {
             // Destination is a file, bind mount /dev/null over the top of it.
             mount_dev_null(&dev_null_fd, &target, syscall).map_err(|err| {
@@ -688,6 +676,56 @@ fn mount_dev_null(
         (libc::OPEN_TREE_CLOEXEC as libc::c_uint)
             | (libc::OPEN_TREE_CLONE as libc::c_uint)
             | (libc::AT_EMPTY_PATH as libc::c_uint),
+    )?;
+    syscall.move_mount(
+        mount_fd.as_fd(),
+        None,
+        target.as_fd(),
+        None,
+        linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+    )
+}
+
+// Mounts a read-only tmpfs on the directory that target refers to.
+fn mount_masked_tmpfs(
+    mount_label: Option<&str>,
+    target: &OwnedFd,
+    syscall: &dyn Syscall,
+) -> std::result::Result<(), SyscallError> {
+    let fs_fd = syscall.fsopen(Some("tmpfs"), libc::FSOPEN_CLOEXEC)?;
+    let set_string = |key, value| {
+        syscall.fsconfig(
+            fs_fd.as_fd(),
+            linux::FSCONFIG_SET_STRING as u32,
+            Some(key),
+            Some(value),
+            0,
+        )
+    };
+    set_string("source", "tmpfs")?;
+    if let Some(label) = mount_label {
+        // Unlike in the data of mount(2), the label is not quoted: a comma in it
+        // does not separate options here.
+        set_string("context", label)?;
+    }
+    syscall.fsconfig(
+        fs_fd.as_fd(),
+        linux::FSCONFIG_SET_FLAG as u32,
+        Some("ro"),
+        None,
+        0,
+    )?;
+    syscall.fsconfig(
+        fs_fd.as_fd(),
+        linux::FSCONFIG_CMD_CREATE as u32,
+        None,
+        None,
+        0,
+    )?;
+    let mount_fd = syscall.fsmount(
+        fs_fd.as_fd(),
+        libc::FSMOUNT_CLOEXEC,
+        Some(linux::MOUNT_ATTR_RDONLY),
     )?;
     syscall.move_mount(
         mount_fd.as_fd(),
@@ -1575,58 +1613,103 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_masked_path_is_file_with_no_label() {
-        let syscall = create_syscall();
-        let mocks = syscall
-            .as_any()
-            .downcast_ref::<TestHelperSyscall>()
-            .unwrap();
-        mocks.set_ret_err(ArgName::MoveMount, || {
-            Err(SyscallError::Nix(nix::errno::Errno::ENOTDIR))
-        });
-
-        let paths = vec!["/proc/self".to_string()];
-        assert!(super::masked_paths(&paths, &None, syscall.as_ref()).is_ok());
-
-        let got = mocks.get_mount_args();
-        let want = MountArgs {
-            source: Some(PathBuf::from("tmpfs")),
-            target: PathBuf::from("/proc/self"),
-            fstype: Some("tmpfs".to_string()),
-            flags: MsFlags::MS_RDONLY,
-            data: Some("".to_string()),
-        };
+    // Asserts that a read-only tmpfs was mounted on the fd of target, and that no
+    // path was looked up for it.
+    fn assert_masked_tmpfs(mocks: &TestHelperSyscall, label: Option<&str>, target: &Path) {
+        let got = mocks.get_fsopen_args();
         assert_eq!(1, got.len());
-        assert_eq!(want, got[0]);
+        assert_eq!(Some("tmpfs".to_string()), got[0].fsname);
+
+        let got: Vec<_> = mocks
+            .get_fsconfig_args()
+            .into_iter()
+            .map(|arg| (arg.cmd as u64, arg.key, arg.val))
+            .collect();
+        let string = |key: &str, val: &str| {
+            (
+                linux::FSCONFIG_SET_STRING,
+                Some(key.to_string()),
+                Some(val.to_string()),
+            )
+        };
+        let mut want = vec![string("source", "tmpfs")];
+        want.extend(label.map(|l| string("context", l)));
+        want.push((linux::FSCONFIG_SET_FLAG, Some("ro".to_string()), None));
+        want.push((linux::FSCONFIG_CMD_CREATE, None, None));
+        assert_eq!(want, got);
+
+        let got = mocks.get_fsmount_args();
+        assert_eq!(1, got.len());
+        assert_eq!(Some(linux::MOUNT_ATTR_RDONLY), got[0].attr_flags);
+
+        let got = mocks.get_move_mount_args();
+        assert_eq!(1, got.len());
+        assert_eq!(None, got[0].to_path);
+        assert_eq!(Some(target.to_path_buf()), got[0].to_dirfd_path);
+        assert_eq!(
+            linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+            got[0].flags
+        );
+
+        assert_eq!(0, mocks.get_mount_args().len());
+        assert_eq!(0, mocks.get_open_tree_args().len());
     }
 
     #[test]
-    fn test_masked_path_is_file_with_label() {
-        let syscall = create_syscall();
-        let mocks = syscall
-            .as_any()
-            .downcast_ref::<TestHelperSyscall>()
-            .unwrap();
-        mocks.set_ret_err(ArgName::MoveMount, || {
-            Err(SyscallError::Nix(nix::errno::Errno::ENOTDIR))
-        });
+    fn test_masked_path_is_directory() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = fs::canonicalize(tmp.path())?.join("dir");
+        fs::create_dir(&dir)?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink("dir", &link)?;
 
-        let paths = vec!["/proc/self".to_string()];
-        assert!(
-            super::masked_paths(&paths, &Some("default".to_string()), syscall.as_ref()).is_ok()
-        );
+        // The categories of an MCS label are separated by a comma.
+        let label = "system_u:object_r:container_file_t:s0:c1,c2";
+        for path in [&dir, &link] {
+            for mount_label in [None, Some(label.to_string())] {
+                let syscall = create_syscall();
+                let paths = vec![path.to_string_lossy().to_string()];
+                super::masked_paths(&paths, &mount_label, syscall.as_ref())
+                    .map_err(anyhow::Error::from)?;
 
-        let got = mocks.get_mount_args();
-        let want = MountArgs {
-            source: Some(PathBuf::from("tmpfs")),
-            target: PathBuf::from("/proc/self"),
-            fstype: Some("tmpfs".to_string()),
-            flags: MsFlags::MS_RDONLY,
-            data: Some("context=\"default\"".to_string()),
-        };
-        assert_eq!(1, got.len());
-        assert_eq!(want, got[0]);
+                let mocks = syscall
+                    .as_any()
+                    .downcast_ref::<TestHelperSyscall>()
+                    .unwrap();
+                assert_masked_tmpfs(mocks, mount_label.as_deref(), &dir);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_masked_path_directory_mount_error() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = vec![tmp.path().to_string_lossy().to_string()];
+
+        for name in [
+            ArgName::Fsopen,
+            ArgName::Fsconfig,
+            ArgName::Fsmount,
+            ArgName::MoveMount,
+        ] {
+            let syscall = create_syscall();
+            let mocks = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap();
+            mocks.set_ret_err(name, || Err(SyscallError::Nix(nix::errno::Errno::EPERM)));
+
+            let err = super::masked_paths(&paths, &None, syscall.as_ref()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InitProcessError::MountPathMasked(SyscallError::Nix(nix::errno::Errno::EPERM))
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1641,14 +1724,6 @@ mod tests {
         });
 
         let paths = vec!["/proc/self/exe".to_string()];
-        assert!(super::masked_paths(&paths, &None, syscall.as_ref()).is_err());
-        let got = mocks.get_mount_args();
-        assert_eq!(0, got.len());
-
-        mocks.set_ret_err(ArgName::Mount, || {
-            Err(SyscallError::Nix(nix::errno::Errno::UnknownErrno))
-        });
-        let paths = vec!["/proc/self".to_string()];
         assert!(super::masked_paths(&paths, &None, syscall.as_ref()).is_err());
         let got = mocks.get_mount_args();
         assert_eq!(0, got.len());
