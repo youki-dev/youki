@@ -945,12 +945,12 @@ fn set_supplementary_gids_with_setgroups(
 fn fix_fd_owner(fd: i32, uid: Uid) {
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
 
-    let is_dev_null = match fstat(fd) {
-        Ok(stat) => verify_dev_null(&stat).is_ok(),
+    let skip = match fstat(fd) {
+        Ok(stat) => stat.st_uid == uid.as_raw() || verify_dev_null(&stat).is_ok(),
         _ => false,
     };
 
-    if !is_dev_null {
+    if !skip {
         // If this fails, the process can still use the fd.
         let _ = unistd::fchown(fd, Some(uid), None);
     }
