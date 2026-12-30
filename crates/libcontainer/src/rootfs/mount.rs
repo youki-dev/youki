@@ -568,9 +568,51 @@ impl Mount {
                 tracing::error!("failed to bind mount cgroup hierarchy: {}", err);
                 err
             })?;
+
+            // "rro" makes the mount read-only through rec_attr, not through the flags.
+            let read_only = mount_option_config.flags.contains(MsFlags::MS_RDONLY)
+                || mount_option_config
+                    .rec_attr
+                    .as_ref()
+                    .is_some_and(|attr| attr.attr_set & linux::MOUNT_ATTR_RDONLY != 0);
+            if !options.cgroup_ns && !read_only {
+                self.clear_inherited_rdonly(options.root, cgroup_mount.destination())
+                    .inspect_err(|err| {
+                        tracing::error!("failed to make the cgroup mount writable: {}", err);
+                    })?;
+            }
         }
 
         Ok(())
+    }
+
+    /// A bind mount is read-only if its source is. Clear that, so that a container that asks
+    /// for a writable mount gets one, as it does with a new mount and with runc.
+    #[cfg(feature = "v2")]
+    fn clear_inherited_rdonly(&self, rootfs: &Path, container_dest: &Path) -> Result<()> {
+        let root = Root::open(rootfs)?;
+        let dest: OwnedFd = root.resolve(container_dest)?.into();
+        let mount_attr = linux::MountAttr {
+            attr_set: 0,
+            attr_clr: linux::MOUNT_ATTR_RDONLY,
+            propagation: 0,
+            userns_fd: 0,
+        };
+
+        match self.syscall.mount_setattr(
+            dest.as_fd(),
+            Path::new(""),
+            linux::AT_EMPTY_PATH,
+            &mount_attr,
+            mem::size_of::<linux::MountAttr>(),
+        ) {
+            // In a user namespace the kernel locks the read-only flag of the host's mount.
+            Err(SyscallError::Nix(Errno::EPERM)) => {
+                tracing::debug!(dest = ?container_dest, "read-only flag is locked, keeping it");
+                Ok(())
+            }
+            result => Ok(result?),
+        }
     }
 
     /// Make parent mount of rootfs private if it was shared, which is required by pivot_root.
@@ -2219,6 +2261,12 @@ mod tests {
         // The mount ends up private, after any propagation the spec asks for.
         assert_eq!(setattr[1].propagation, MsFlags::MS_SLAVE.bits());
         assert_eq!(setattr[2].propagation, MsFlags::MS_PRIVATE.bits());
+        // The spec asks for a read-only mount, so it must stay read-only.
+        assert!(
+            setattr
+                .iter()
+                .all(|a| a.attr_clr & linux::MOUNT_ATTR_RDONLY == 0)
+        );
 
         let mv = s.get_move_mount_args();
         assert_eq!(mv.len(), 1);
@@ -2226,6 +2274,79 @@ mod tests {
             mv[0].to_dirfd_path.as_deref(),
             Some(tmp.path().join_safely(container_cgroup)?.as_path())
         );
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "v2")]
+    fn test_mount_cgroup_v2_without_cgroup_ns_clears_rdonly() -> Result<()> {
+        // The source of the bind mount is opened for real, so this needs a cgroup v2 mount.
+        if libcgroups::v2::util::get_unified_mount_point().is_err() {
+            eprintln!("skipping: cgroup v2 is not mounted");
+            return Ok(());
+        }
+
+        for (option, clears) in [("rw", 1), ("nosuid", 1), ("ro", 0), ("rro", 0)] {
+            let tmp = tempfile::tempdir()?;
+            let spec_cgroup_mount = SpecMountBuilder::default()
+                .destination("/sys/fs/cgroup")
+                .source("cgroup")
+                .typ("cgroup")
+                .options(vec![option.to_string()])
+                .build()
+                .context("failed to build cgroup mount")?;
+            let mount_opts = MountOptions {
+                root: tmp.path(),
+                label: None,
+                cgroup_ns: false,
+            };
+
+            let mounter = Mount::new();
+            mounter
+                .mount_cgroup_v2(
+                    &spec_cgroup_mount,
+                    &mount_opts,
+                    &parse_mount(&spec_cgroup_mount)?,
+                )
+                .context("failed to mount cgroup v2")?;
+
+            let setattr: Vec<_> = helper_syscall(&mounter)
+                .get_mount_setattr_args()
+                .into_iter()
+                .filter(|a| a.attr_clr & linux::MOUNT_ATTR_RDONLY != 0)
+                .collect();
+            assert_eq!(setattr.len(), clears, "{option}");
+            for attr in setattr {
+                assert_eq!(attr.attr_clr, linux::MOUNT_ATTR_RDONLY);
+                assert_eq!(attr.attr_set, 0);
+                assert_eq!(attr.flags, linux::AT_EMPTY_PATH);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "v2")]
+    fn test_clear_inherited_rdonly_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mounter = Mount::new();
+        let s = helper_syscall(&mounter);
+
+        // The flag is locked in a user namespace, which must not fail the container.
+        s.set_ret_err(ArgName::MountSetattr, || {
+            Err(SyscallError::Nix(Errno::EPERM))
+        });
+        mounter.clear_inherited_rdonly(tmp.path(), Path::new("/"))?;
+
+        s.set_ret_err(ArgName::MountSetattr, || {
+            Err(SyscallError::Nix(Errno::EINVAL))
+        });
+        assert!(matches!(
+            mounter.clear_inherited_rdonly(tmp.path(), Path::new("/")),
+            Err(MountError::Syscall(SyscallError::Nix(Errno::EINVAL)))
+        ));
 
         Ok(())
     }
