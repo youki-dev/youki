@@ -20,7 +20,7 @@ on:
       - 'tests/contest/contest/src/tests/mod.rs'
       - 'tests/contest/contest/src/tests/wasm/**'
       - 'tests/contest/test_framework/**'
-      - 'tools/wasm-sample/**'
+      - 'tests/contest/wasmtest/**'
 
 permissions:
   contents: read

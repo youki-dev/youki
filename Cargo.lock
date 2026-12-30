@@ -6464,6 +6464,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmtest"
+version = "0.0.1"
+
+[[package]]
 name = "wasmtime"
 version = "52.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

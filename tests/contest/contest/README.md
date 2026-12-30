@@ -19,6 +19,24 @@ This provides following commandline options :
 - --runtime (-r) : Required. Takes path of runtime executable to be tested. If the path is not valid, the program exits.
 - --tests (-t) : Optional. Takes a list of tests to be run, and runs only those tests. Format for it is : `test-grp-1::test-1,test-2 <space> test-grp-2 <space> test-grp-3::test-3 ...`. The test groups with no specific tests specified, (test-grp-2 in the example) , will run all of its tests, and in other cases, only selected tests will be run. Test groups not mentioned will be ignored.
 
+## Wasm executors
+
+Run each engine separately from the repository root on Linux. In addition to
+the usual youki build dependencies, WasmEdge needs the zstd development package.
+
+```console
+$ rustup target add wasm32-wasip1
+$ just test-wasm wasmer
+$ just test-wasm wasmedge
+$ just test-wasm wasmtime
+```
+
+Each command builds the WASI guest in `tests/contest/wasmtest` and passes its
+path to the `wasm` group via `CONTEST_WASMTEST`. Regular runs skip this group
+when the variable is unset. The guest reports its arguments and environment
+or deliberately traps. The host tests also exercise module loading with an
+invalid file and with no module file at all.
+
 ## Adding tests
 
 To create and run tests, we use a custom test_framework, which resides in youki_integration_test/test_framework.
