@@ -5,12 +5,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
+use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::eventfd::{EfdFlags, EventFd};
-use nix::sys::signal::{self, kill};
 use nix::sys::signalfd::SigSet;
 use nix::sys::termios::{self, OutputFlags, Termios};
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use nix::{libc, unistd};
 
@@ -220,6 +219,21 @@ fn setup_console_bridge(master: Option<OwnedFd>) -> Result<Option<ConsoleBridge>
     }
 }
 
+/// `SigSet::wait` does not support real-time signals.
+fn wait_signal(signal_set: &SigSet) -> nix::Result<i32> {
+    let mut signal = 0;
+    // sigwait returns the error number instead of setting errno.
+    match unsafe { libc::sigwait(signal_set.as_ref(), &mut signal) } {
+        0 => Ok(signal),
+        err => Err(Errno::from_raw(err)),
+    }
+}
+
+/// `nix::sys::signal::kill` does not support real-time signals.
+fn send_signal(pid: Pid, signal: i32) -> nix::Result<()> {
+    Errno::result(unsafe { libc::kill(pid.as_raw(), signal) }).map(drop)
+}
+
 // handle_foreground will match the `runc` behavior running the foreground mode.
 // The youki main process will wait and reap the container init process. The
 // youki main process also forwards most of the signals to the container init
@@ -249,11 +263,8 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
     }
 
     loop {
-        match signal_set
-            .wait()
-            .with_context(|| "failed to call sigwait")?
-        {
-            signal::SIGCHLD => {
+        match wait_signal(&signal_set).with_context(|| "failed to call sigwait")? {
+            libc::SIGCHLD => {
                 // Reap all child until either container init process exits or
                 // no more child to be reaped. Once the container init process
                 // exits we can then return.
@@ -262,11 +273,11 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
                     return Ok(status);
                 }
             }
-            signal::SIGURG => {
+            libc::SIGURG => {
                 // In `runc`, SIGURG is used by go runtime and should not be forwarded to
                 // the container process. Here, we just ignore the signal.
             }
-            signal::SIGWINCH => {
+            libc::SIGWINCH => {
                 if let Some(console) = &console {
                     // Resize failure is not fatal; the container just keeps its old size.
                     let _ = console.resize_to_host().map_err(|err| {
@@ -277,7 +288,7 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
             signal => {
                 tracing::trace!(?signal, "forwarding signal");
                 // There is nothing we can do if we fail to forward the signal.
-                let _ = kill(init_pid, Some(signal)).map_err(|err| {
+                let _ = send_signal(init_pid, signal).map_err(|err| {
                     tracing::warn!(
                         ?err,
                         ?signal,
@@ -291,26 +302,26 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
 
 fn reap_children(init_pid: Pid) -> Result<Option<i32>> {
     loop {
-        match waitpid(None, Some(WaitPidFlag::WNOHANG))? {
-            WaitStatus::Exited(pid, status) => {
-                if pid.eq(&init_pid) {
-                    return Ok(Some(status));
-                }
+        // `nix::sys::wait::waitpid` reaps a child killed by a real-time signal,
+        // but returns EINVAL instead of its status.
+        let mut status = 0;
+        let pid = Errno::result(unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) })?;
+        if pid == 0 {
+            // No more child to reap.
+            return Ok(None);
+        }
 
-                // Else, some random child process exited, ignoring...
-            }
-            WaitStatus::Signaled(pid, signal, _) => {
-                if pid.eq(&init_pid) {
-                    return Ok(Some(128 + signal as i32));
-                }
+        if pid != init_pid.as_raw() {
+            // Some random child process exited, ignoring...
+            continue;
+        }
 
-                // Else, some random child process exited, ignoring...
-            }
-            WaitStatus::StillAlive => {
-                // No more child to reap.
-                return Ok(None);
-            }
-            _ => {}
+        if libc::WIFEXITED(status) {
+            return Ok(Some(libc::WEXITSTATUS(status)));
+        }
+
+        if libc::WIFSIGNALED(status) {
+            return Ok(Some(128 + libc::WTERMSIG(status)));
         }
     }
 }
@@ -320,7 +331,8 @@ mod tests {
     use std::time::Duration;
 
     use nix::sys::signal::Signal::{SIGINT, SIGKILL};
-    use nix::sys::wait;
+    use nix::sys::signal::kill;
+    use nix::sys::wait::{self, WaitPidFlag, WaitStatus};
     use nix::unistd;
 
     use super::*;
@@ -466,19 +478,69 @@ mod tests {
     }
 
     #[test]
+    fn test_foreground_forward_realtime_signal() -> Result<()> {
+        // P0 = test, P1 = mock youki, P2 = mock init. P2 exits with 42 only if
+        // it receives the real-time signal that P0 sent to P1.
+        let signal = libc::SIGRTMIN() + 3;
+        match unsafe { unistd::fork()? } {
+            unistd::ForkResult::Parent { child } => {
+                // Inside P0. Give P1 time to block the signal, see
+                // `test_foreground_forward_sig`.
+                std::thread::sleep(Duration::from_secs(1));
+                send_signal(child, signal)?;
+                assert_eq!(wait::waitpid(child, None)?, WaitStatus::Exited(child, 42));
+            }
+            unistd::ForkResult::Child => {
+                // Inside P1. Block the signals before the fork, so that P2
+                // cannot be killed by a signal that arrives early.
+                let signal_set = SigSet::all();
+                if signal_set.thread_block().is_err() {
+                    std::process::exit(255);
+                }
+                match unsafe { unistd::fork() } {
+                    Ok(unistd::ForkResult::Parent { child }) => {
+                        std::process::exit(handle_foreground(child, None).unwrap_or(255));
+                    }
+                    Ok(unistd::ForkResult::Child) => {
+                        // Inside P2. SIGALRM ends the wait if nothing is forwarded.
+                        let mut received = 0;
+                        unsafe {
+                            libc::alarm(5);
+                            libc::sigwait(signal_set.as_ref(), &mut received);
+                        }
+                        std::process::exit(if received == signal { 42 } else { 1 });
+                    }
+                    Err(_) => std::process::exit(255),
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_reap_children_signal_exit_code() -> Result<()> {
+        assert_signal_exit_code(libc::SIGKILL)
+    }
+
+    #[test]
+    fn test_reap_children_realtime_signal_exit_code() -> Result<()> {
+        assert_signal_exit_code(libc::SIGRTMIN() + 3)
+    }
+
+    fn assert_signal_exit_code(signal: i32) -> Result<()> {
         // Isolate the reaped process from the test harness: P0 runs the test,
-        // P1 calls reap_children, and P2 is terminated by SIGKILL.
+        // P1 calls reap_children, and P2 is terminated by the signal.
         match unsafe { unistd::fork()? } {
             unistd::ForkResult::Parent { child } => {
                 assert_eq!(
                     wait::waitpid(child, None)?,
-                    WaitStatus::Exited(child, 128 + SIGKILL as i32)
+                    WaitStatus::Exited(child, 128 + signal)
                 );
             }
             unistd::ForkResult::Child => match unsafe { unistd::fork() } {
                 Ok(unistd::ForkResult::Parent { child }) => {
-                    if kill(child, SIGKILL).is_err() {
+                    if send_signal(child, signal).is_err() {
                         std::process::exit(255);
                     }
 
