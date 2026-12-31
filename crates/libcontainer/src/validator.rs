@@ -508,7 +508,13 @@ impl Validator {
                 "defaultErrnoRet".to_string(),
             ));
         }
+        if seccomp.listener_metadata().is_some() && seccomp.listener_path().is_none() {
+            return Err(ErrInvalidSpec::SeccompListenerMetadataWithoutPath);
+        }
         for syscall in seccomp.syscalls().iter().flatten() {
+            if syscall.names().is_empty() {
+                return Err(ErrInvalidSpec::SeccompEmptySyscallNames);
+            }
             if syscall.errno_ret().is_some() && !supports_errno(syscall.action()) {
                 return Err(ErrInvalidSpec::SeccompErrnoRet(format!(
                     "errnoRet of syscall {:?}",
@@ -1404,6 +1410,67 @@ mod tests {
         // No errno anywhere -> Ok
         let spec = spec_with_seccomp(ScmpActAllow, None, Some((ScmpActKill, None)));
         assert!(Validator::validate_spec_for_seccomp(&spec).is_ok());
+    }
+
+    // Parses the spec from JSON, as the values come from config.json.
+    fn validate_seccomp_json(seccomp: serde_json::Value) -> Result<(), ErrInvalidSpec> {
+        let spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.0.2",
+            "linux": { "seccomp": seccomp }
+        }))
+        .unwrap();
+        Validator::validate_spec_for_seccomp(&spec)
+    }
+
+    #[test]
+    fn test_validate_spec_for_seccomp_listener_metadata() {
+        assert!(matches!(
+            validate_seccomp_json(serde_json::json!({
+                "defaultAction": "SCMP_ACT_ALLOW",
+                "listenerMetadata": "test-meta"
+            })),
+            Err(ErrInvalidSpec::SeccompListenerMetadataWithoutPath)
+        ));
+
+        for listener in [
+            serde_json::json!({ "defaultAction": "SCMP_ACT_ALLOW" }),
+            serde_json::json!({
+                "defaultAction": "SCMP_ACT_ALLOW",
+                "listenerPath": "/run/seccomp.sock"
+            }),
+            serde_json::json!({
+                "defaultAction": "SCMP_ACT_ALLOW",
+                "listenerPath": "/run/seccomp.sock",
+                "listenerMetadata": "test-meta"
+            }),
+        ] {
+            assert!(validate_seccomp_json(listener).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_validate_spec_for_seccomp_syscall_names() {
+        let with_syscalls = |syscalls: serde_json::Value| {
+            validate_seccomp_json(serde_json::json!({
+                "defaultAction": "SCMP_ACT_ALLOW",
+                "syscalls": syscalls
+            }))
+        };
+        let valid = serde_json::json!({ "names": ["mkdir"], "action": "SCMP_ACT_ERRNO" });
+        let empty = serde_json::json!({ "names": [], "action": "SCMP_ACT_ERRNO" });
+
+        assert!(with_syscalls(serde_json::json!([])).is_ok());
+        assert!(with_syscalls(serde_json::json!([valid])).is_ok());
+        // Every entry is checked, not only the first one.
+        for syscalls in [
+            serde_json::json!([empty]),
+            serde_json::json!([valid, empty]),
+        ] {
+            assert!(matches!(
+                with_syscalls(syscalls),
+                Err(ErrInvalidSpec::SeccompEmptySyscallNames)
+            ));
+        }
     }
 
     #[test]
