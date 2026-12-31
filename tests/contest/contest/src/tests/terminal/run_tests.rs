@@ -7,7 +7,7 @@ use anyhow::{Context, anyhow};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::termios::{self, LocalFlags};
 use nix::unistd::Pid;
-use oci_spec::runtime::{ProcessBuilder, SpecBuilder};
+use oci_spec::runtime::{HookBuilder, HooksBuilder, ProcessBuilder, SpecBuilder};
 use test_framework::{TestResult, test_result};
 
 use super::{
@@ -51,6 +51,54 @@ pub(crate) fn terminal_false_stdio_pipes_test() -> TestResult {
         TestResult::Failed(anyhow!(
             "stdio is not a pipe: output={output:?} status={status:?}"
         ))
+    }
+}
+
+// A createContainer hook runs before the runtime starts to relay the stdio pipes.
+// Writing more than a pipe holds (64 KiB) to stderr must not block it.
+pub(crate) fn terminal_false_hook_large_stderr_test() -> TestResult {
+    let id = generate_uuid().to_string();
+    let bundle = prepare_bundle().unwrap();
+    let process = ProcessBuilder::default()
+        .terminal(false)
+        .args(vec!["true".to_string()])
+        .build()
+        .unwrap();
+    let hook = HookBuilder::default()
+        .path("/bin/sh")
+        .args(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "dd if=/dev/zero bs=1000 count=200 >&2; echo HOOK_DONE >&2".to_string(),
+        ])
+        .build()
+        .unwrap();
+    let hooks = HooksBuilder::default()
+        .create_container(vec![hook])
+        .build()
+        .unwrap();
+    let spec = SpecBuilder::default()
+        .process(process)
+        .hooks(hooks)
+        .build()
+        .unwrap();
+    set_config(&bundle, &spec).unwrap();
+
+    let pty = test_result!(sized_pty(24, 80).context("failed to open test pty"));
+    let mut child = test_result!(
+        spawn_on_pty(run_command(bundle.as_ref(), &id), pty.slave)
+            .context("failed to spawn container")
+    );
+    let reader = drain_master(pty.master);
+    let status = test_result!(
+        wait_timeout(&mut child, Duration::from_secs(30)).context("failed to wait for container")
+    );
+    let output = reader.join().unwrap_or_default();
+
+    if status.success() && output.contains("HOOK_DONE") {
+        TestResult::Passed
+    } else {
+        TestResult::Failed(anyhow!("hook stderr is missing: status={status:?}"))
     }
 }
 

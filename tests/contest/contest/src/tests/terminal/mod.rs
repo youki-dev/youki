@@ -246,6 +246,10 @@ pub fn get_terminal_test() -> TestGroup {
             Box::new(run_tests::terminal_false_stdio_pipes_test),
         )),
         Box::new(Test::new(
+            "terminal_false_hook_large_stderr",
+            Box::new(run_tests::terminal_false_hook_large_stderr_test),
+        )),
+        Box::new(Test::new(
             "terminal_no_console_socket",
             Box::new(run_tests::terminal_no_console_socket_test),
         )),
