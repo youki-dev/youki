@@ -30,6 +30,7 @@ libcgroups = { path = "../libcgroups", default-features = false, version = "0.9.
 libcontainer = { path = "../libcontainer", default-features = false, version = "0.9.0" } # MARK: Version
 liboci-cli = { workspace = true }
 nix = { workspace = true, features = ["event", "poll"] }
+pathrs = { workspace = true }
 pentacle = { workspace = true }
 procfs = { workspace = true }
 serde_json = { workspace = true }

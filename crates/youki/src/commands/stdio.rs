@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
@@ -14,6 +14,8 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use nix::unistd::{self, Gid, Pid, Uid, pipe2};
 use oci_spec::runtime::{LinuxIdMapping, LinuxIdMappingBuilder, LinuxNamespaceType, Spec};
+use pathrs::flags::OpenFlags;
+use pathrs::procfs::{ProcfsBase, ProcfsHandle};
 
 // Pipe endpoint ownership (arrows show the intended data flow):
 //
@@ -193,17 +195,34 @@ pub(crate) fn pipe_owner(spec: &Spec) -> Result<Option<(Uid, Gid)>> {
 
 /// Returns the host IDs that should own the stdio pipes, like [`pipe_owner`],
 /// using the ID mappings of `pid`. `pid` must be in the container's user
-/// namespace, such as the init of a running container. No special case is
-/// needed without a user namespace: the mappings are then the identity mapping.
+/// namespace, such as the init of a running container.
 pub(crate) fn pipe_owner_from_proc(pid: Pid, uid_in_container: u32) -> Result<(Uid, Gid)> {
-    let uid = host_id_from_proc(pid, uid_in_container, "uid_map")?;
-    let gid = host_id_from_proc(pid, 0, "gid_map")?;
+    let procfs = ProcfsHandle::new()?;
+
+    // When the current process is in the same user namespace as `pid`, the
+    // kernel shows the mappings to the parent user namespace. fchown needs the
+    // IDs as they are.
+    let current_user_ns = procfs.readlink(ProcfsBase::ProcSelf, "ns/user")?;
+    let container_user_ns = procfs
+        .readlink(ProcfsBase::ProcPid(pid.as_raw() as u32), "ns/user")
+        .with_context(|| format!("failed to read the user namespace of {pid}"))?;
+    if current_user_ns == container_user_ns {
+        return Ok((Uid::from_raw(uid_in_container), Gid::from_raw(0)));
+    }
+
+    let uid = host_id_from_proc(&procfs, pid, uid_in_container, "uid_map")?;
+    let gid = host_id_from_proc(&procfs, pid, 0, "gid_map")?;
     Ok((Uid::from_raw(uid), Gid::from_raw(gid)))
 }
 
 /// Maps a container ID to the host ID through `/proc/<pid>/<file>`.
-fn host_id_from_proc(pid: Pid, id_in_container: u32, file: &str) -> Result<u32> {
-    let mappings = read_id_mappings(pid, file)?;
+fn host_id_from_proc(
+    procfs: &ProcfsHandle,
+    pid: Pid,
+    id_in_container: u32,
+    file: &str,
+) -> Result<u32> {
+    let mappings = read_id_mappings(procfs, pid, file)?;
     map_to_host_id(id_in_container, &mappings)
         .with_context(|| format!("container ID {id_in_container} is not mapped in {file}"))
 }
@@ -229,9 +248,16 @@ fn proc_pid(path: &Path) -> Option<Pid> {
 }
 
 /// Reads `/proc/<pid>/uid_map` or `/proc/<pid>/gid_map`.
-fn read_id_mappings(pid: Pid, file: &str) -> Result<Vec<LinuxIdMapping>> {
-    let path = format!("/proc/{pid}/{file}");
-    let text = fs::read_to_string(&path).with_context(|| format!("failed to read {path}"))?;
+fn read_id_mappings(procfs: &ProcfsHandle, pid: Pid, file: &str) -> Result<Vec<LinuxIdMapping>> {
+    let map_file = procfs
+        .open(
+            ProcfsBase::ProcPid(pid.as_raw() as u32),
+            file,
+            OpenFlags::O_RDONLY | OpenFlags::O_CLOEXEC,
+        )
+        .with_context(|| format!("failed to open /proc/{pid}/{file}"))?;
+    let text = io::read_to_string(map_file)
+        .with_context(|| format!("failed to read /proc/{pid}/{file}"))?;
     text.lines()
         .map(|line| {
             let fields = line
@@ -340,6 +366,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    // Run this under `podman unshare` to cover a nested user namespace, where
+    // uid_map and gid_map are not the identity mapping.
+    #[test]
+    fn pipe_owner_from_proc_keeps_ids_in_same_user_ns() -> Result<()> {
+        let owner = pipe_owner_from_proc(Pid::this(), 1234)?;
+        assert_eq!(owner, (Uid::from_raw(1234), Gid::from_raw(0)));
+        Ok(())
+    }
 
     // Descendants of init may keep the container's stdio open after init exits.
     // Dropping the relay must still stop both output threads without waiting
