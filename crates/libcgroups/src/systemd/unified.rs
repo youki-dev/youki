@@ -82,6 +82,12 @@ impl Unified {
                 .get("cpu.idle")
                 .is_some_and(|idle| idle.trim() == "1");
 
+        // io.bfq.weight and io.weight both map to IOWeight. Which of them sets it is decided
+        // here, because the order of the keys in the map is random.
+        let bfq_io_weight = unified
+            .get("io.bfq.weight")
+            .and_then(|weight| Self::bfq_io_weight(weight, systemd_version));
+
         for (key, value) in unified {
             if key.contains('/') {
                 return Err(SystemdUnifiedError::InvalidFilename {
@@ -238,25 +244,26 @@ impl Unified {
                     properties.insert(pids::TASKS_MAX, Variant::U64(pids));
                 }
                 "io.bfq.weight" => {
-                    // A plain BFQ weight maps to IOWeight, so systemd writes io.bfq.weight
-                    // itself and the value survives the next time systemd applies the unit.
-                    // The other forms of the file ("default N", per-device lines) have no
-                    // pre-image here and are left to the cgroupfs write below, as before.
-                    match value.trim().parse::<u16>() {
-                        Ok(weight) if (1..=1000).contains(&weight) => {
-                            match io::bfq_weight_to_io_weight(weight, systemd_version) {
-                                Some(io_weight) => {
-                                    properties.insert(io::IO_WEIGHT, Variant::U64(io_weight));
-                                }
-                                None => tracing::debug!(
-                                    "systemd {systemd_version} predates 243, before systemd derives io.bfq.weight from {}; leaving \
-                                     io.bfq.weight to the cgroupfs write",
-                                    io::IO_WEIGHT
-                                ),
-                            }
+                    if let Some(io_weight) = bfq_io_weight {
+                        properties.insert(io::IO_WEIGHT, Variant::U64(io_weight));
+                    }
+                }
+                "io.weight" => {
+                    if bfq_io_weight.is_some() {
+                        tracing::warn!(
+                            "cannot apply both io.weight and io.bfq.weight to systemd, ignoring io.weight"
+                        );
+                        continue;
+                    }
+
+                    // Already in the scale of IOWeight, unlike io.bfq.weight, and systemd writes
+                    // it to io.weight unchanged. It also derives io.bfq.weight from it.
+                    match Self::default_io_weight(value) {
+                        Some(weight) => {
+                            properties.insert(io::IO_WEIGHT, Variant::U64(weight));
                         }
-                        _ => tracing::debug!(
-                            "io.bfq.weight value {value:?} is not a plain weight in [1, 1000], \
+                        None => tracing::debug!(
+                            "io.weight value {value:?} has no default weight in [1, 10000], \
                              only writing it to cgroupfs"
                         ),
                     }
@@ -271,6 +278,55 @@ impl Unified {
         }
 
         Ok(())
+    }
+
+    /// Returns the IOWeight that stands for a unified io.bfq.weight value.
+    ///
+    /// A plain BFQ weight maps to IOWeight, so systemd writes io.bfq.weight itself and the
+    /// value survives the next time systemd applies the unit. The other forms of the file
+    /// ("default N", per-device lines) have no pre-image here and are left to the cgroupfs
+    /// write of the manager.
+    fn bfq_io_weight(value: &str, systemd_version: u32) -> Option<u64> {
+        let weight = match value.trim().parse::<u16>() {
+            Ok(weight) if (1..=1000).contains(&weight) => weight,
+            _ => {
+                tracing::debug!(
+                    "io.bfq.weight value {value:?} is not a plain weight in [1, 1000], \
+                     only writing it to cgroupfs"
+                );
+                return None;
+            }
+        };
+
+        let io_weight = io::bfq_weight_to_io_weight(weight, systemd_version);
+        if io_weight.is_none() {
+            tracing::debug!(
+                "systemd {systemd_version} predates 243, before systemd derives io.bfq.weight from {}; \
+                 leaving io.bfq.weight to the cgroupfs write",
+                io::IO_WEIGHT
+            );
+        }
+        io_weight
+    }
+
+    /// Returns the default weight that a unified io.weight value sets, if any.
+    ///
+    /// The kernel takes it as "N" or "default N", and a value can also have per-device lines
+    /// ("MAJ:MIN N"). Those are left to the cgroupfs write of the manager; systemd only
+    /// writes the default weight, so it does not reset them. Each line is written on its own,
+    /// so the last default weight is the one that stays.
+    fn default_io_weight(value: &str) -> Option<u64> {
+        value
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                line.strip_prefix("default")
+                    .unwrap_or(line)
+                    .trim_start()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .rfind(|weight| (1..=10000).contains(weight))
     }
 
     /// Returns the OOMPolicy that stands for a unified memory.oom.group value, as in runc.
@@ -773,14 +829,104 @@ mod tests {
     }
 
     #[test]
-    fn test_io_weight_is_left_to_cgroupfs() -> Result<()> {
-        // a plain io.weight value is not mapped, so it gets no property
-        let unified = unified_map(&[("io.weight", "500")]);
-        let mut actual: HashMap<&str, Variant> = HashMap::new();
+    fn test_io_weight_is_not_converted() -> Result<()> {
+        // io.weight and IOWeight have the same scale, on every systemd version
+        for (version, value, expected) in [
+            (242u32, "500", 500u64),
+            (245, "500", 500),
+            (250, "1", 1),
+            (250, "100", 100),
+            (250, "500", 500),
+            (250, "10000", 10000),
+            (250, "500\n", 500),
+            // the form the kernel prints
+            (250, "default 500", 500),
+            (250, "default 500\n", 500),
+            // only the default weight maps to IOWeight, wherever it is
+            (250, "default 500\n8:0 200", 500),
+            (250, "8:0 200\ndefault 500\n", 500),
+            // each line is a write of its own, so the last one stays
+            (250, "default 200\ndefault 500", 500),
+        ] {
+            // arrange
+            let unified = unified_map(&[("io.weight", value)]);
+            let mut actual: HashMap<&str, Variant> = HashMap::new();
 
-        Unified::apply(&unified, 245, &mut actual).context("apply unified")?;
+            // act
+            Unified::apply(&unified, version, &mut actual).context("apply unified")?;
 
-        assert!(actual.is_empty());
+            // assert
+            assert_eq!(
+                actual.get(io::IO_WEIGHT),
+                Some(&Variant::U64(expected)),
+                "{value:?} on systemd {version}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_io_weight_without_default_weight_is_left_to_cgroupfs() -> Result<()> {
+        // the kernel rejects all of these but the per-device weight, and the cgroupfs write
+        // of the manager returns that error
+        for value in ["8:0 200", "0", "10001", "default 0", "default", "x"] {
+            // arrange
+            let unified = unified_map(&[("io.weight", value)]);
+            let mut actual: HashMap<&str, Variant> = HashMap::new();
+
+            // act
+            Unified::apply(&unified, 250, &mut actual).context("apply unified")?;
+
+            // assert
+            assert!(actual.is_empty(), "{value:?}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_io_weight_replaces_block_io_weight() -> Result<()> {
+        // arrange: the io controller runs first and has set IOWeight from blockIO.weight 500
+        let unified = unified_map(&[("io.weight", "200")]);
+        let mut actual: HashMap<&str, Variant> =
+            HashMap::from([(io::IO_WEIGHT, Variant::U64(4500))]);
+
+        // act
+        Unified::apply(&unified, 250, &mut actual).context("apply unified")?;
+
+        // assert
+        assert_eq!(actual.get(io::IO_WEIGHT), Some(&Variant::U64(200)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_io_bfq_weight_takes_precedence_over_io_weight() -> Result<()> {
+        for (version, bfq_weight, expected) in [
+            (250u32, "500", 4500u64),
+            // these io.bfq.weight values send no IOWeight, which leaves it to io.weight
+            (250, "default 500", 200),
+            (250, "8:0 500", 200),
+            (242, "500", 200),
+        ] {
+            // the order of the keys differs between two maps, and must not matter
+            for _ in 0..32 {
+                // arrange
+                let unified = unified_map(&[("io.weight", "200"), ("io.bfq.weight", bfq_weight)]);
+                let mut actual: HashMap<&str, Variant> = HashMap::new();
+
+                // act
+                Unified::apply(&unified, version, &mut actual).context("apply unified")?;
+
+                // assert
+                assert_eq!(
+                    actual.get(io::IO_WEIGHT),
+                    Some(&Variant::U64(expected)),
+                    "io.bfq.weight {bfq_weight:?} on systemd {version}"
+                );
+            }
+        }
+
         Ok(())
     }
 
