@@ -480,21 +480,22 @@ mod tests {
     #[test]
     fn test_foreground_forward_realtime_signal() -> Result<()> {
         // P0 = test, P1 = mock youki, P2 = mock init. P2 exits with 42 only if
-        // it receives the real-time signal that P0 sent to P1.
+        // it receives the real-time signal that was queued on P1.
         let signal = libc::SIGRTMIN() + 3;
         match unsafe { unistd::fork()? } {
             unistd::ForkResult::Parent { child } => {
-                // Inside P0. Give P1 time to block the signal, see
-                // `test_foreground_forward_sig`.
-                std::thread::sleep(Duration::from_secs(1));
-                send_signal(child, signal)?;
+                // Inside P0
                 assert_eq!(wait::waitpid(child, None)?, WaitStatus::Exited(child, 42));
             }
             unistd::ForkResult::Child => {
                 // Inside P1. Block the signals before the fork, so that P2
                 // cannot be killed by a signal that arrives early.
-                let signal_set = SigSet::all();
-                if signal_set.thread_block().is_err() {
+                if SigSet::all().thread_block().is_err() {
+                    std::process::exit(255);
+                }
+                // Stays pending on P1 until handle_foreground reads it. P2 does
+                // not inherit pending signals.
+                if send_signal(unistd::getpid(), signal).is_err() {
                     std::process::exit(255);
                 }
                 match unsafe { unistd::fork() } {
@@ -502,12 +503,18 @@ mod tests {
                         std::process::exit(handle_foreground(child, None).unwrap_or(255));
                     }
                     Ok(unistd::ForkResult::Child) => {
-                        // Inside P2. SIGALRM ends the wait if nothing is forwarded.
-                        let mut received = 0;
-                        unsafe {
-                            libc::alarm(5);
-                            libc::sigwait(signal_set.as_ref(), &mut received);
-                        }
+                        // Inside P2. Wait only for this signal, so that others
+                        // (e.g. SIGWINCH) cannot end the wait.
+                        let timeout = libc::timespec {
+                            tv_sec: 5,
+                            tv_nsec: 0,
+                        };
+                        let received = unsafe {
+                            let mut set = std::mem::zeroed();
+                            libc::sigemptyset(&mut set);
+                            libc::sigaddset(&mut set, signal);
+                            libc::sigtimedwait(&set, std::ptr::null_mut(), &timeout)
+                        };
                         std::process::exit(if received == signal { 42 } else { 1 });
                     }
                     Err(_) => std::process::exit(255),
@@ -556,6 +563,10 @@ mod tests {
                     }
                 }
                 Ok(unistd::ForkResult::Child) => {
+                    // The test runner may have left the signal blocked.
+                    if SigSet::all().thread_unblock().is_err() {
+                        std::process::exit(255);
+                    }
                     std::thread::sleep(Duration::from_secs(30));
                     std::process::exit(0);
                 }
