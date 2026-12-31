@@ -2,20 +2,23 @@ use oci_spec::runtime::{LinuxDeviceCgroup, LinuxDeviceType};
 
 use crate::common::{default_allow_devices, default_devices};
 
-// For cgroup v1 compatibility, runc implements a device emulator to calculate the final rules given
-// a list of user-defined rules.
-// https://github.com/opencontainers/runc/commit/2353ffec2bb670a200009dc7a54a56b93145f141
-//
-// I chose to implement a very simple algorithm, which will just work in most cases, but with
-// diversion from cgroupv1 in some cases:
-//  1. just add used-defined rules one by one
+// youki keeps the device rules as an ordered list:
+//  1. just add user-defined rules one by one
 //  2. discard existing rules when encountering a rule with type='a', and change to deny/allow all
-//     list according the 'allow' of the rule
+//     list according to the 'allow' of the rule
 //  3. bpf program will check rules in *reversed* order; each requested access bit is decided by
 //     the last rule that covers it, and bits no rule covers get the default action
 //
-
-// FIXME: should we use runc's implementation?
+// runc instead folds the rules into a set, the way the cgroup v1 devices.allow and devices.deny
+// files do, and uses that set on cgroup v2 as well:
+// https://github.com/opencontainers/cgroups/blob/2e8f23d/devices/devices_emulator.go
+//
+// We keep the ordered list on purpose (https://github.com/youki-dev/youki/issues/3911), so some
+// rule lists behave differently from runc. After a leading deny-all:
+//  - allow `c *:*`, then deny `c 10:229`: youki denies 10:229 and allows the other char devices.
+//    runc rejects the spec, because cgroup v1 cannot punch a hole in a wildcard rule.
+//  - allow `c 10:229`, then deny `c *:*`: youki denies 10:229, because the later rule covers it.
+//    runc still allows it, because a wildcard deny only removes the same wildcard entry.
 pub struct Emulator {
     pub default_allow: bool,
     pub rules: Vec<LinuxDeviceCgroup>,
