@@ -6,9 +6,10 @@ use std::os::unix::io::AsRawFd;
 use oci_spec::runtime::{LinuxNamespaceType, Spec};
 
 use super::container_criu::{
-    CRIU_VERSION_MINIMUM, DESCRIPTORS_JSON, add_external_mount, check_cgroup_v1_unsupported,
-    check_criu_version, configure_criu_common_options, handle_checkpointing_external_namespaces,
-    open_image_dir, open_work_dir, resolve_mount_dest_in_rootfs,
+    CRIU_VERSION_MINIMUM, CriuLog, DESCRIPTORS_JSON, add_external_mount,
+    check_cgroup_v1_unsupported, check_criu_version, configure_criu_common_options,
+    criu_was_started, handle_checkpointing_external_namespaces, open_image_dir, open_work_dir,
+    resolve_mount_dest_in_rootfs,
 };
 use super::{Container, ContainerStatus};
 use crate::container::container::CheckpointOptions;
@@ -132,7 +133,6 @@ impl Container {
         // It seems to be necessary to be defined outside of 'if' to
         // keep the FD open until CRIU uses it.
         let work_dir: File;
-        // TODO: fall back to image_path when work_path is not specified
         if let Some(wp) = &opts.work_path {
             work_dir = open_work_dir(wp)?;
             criu.set_work_dir_fd(work_dir.as_raw_fd());
@@ -222,7 +222,17 @@ impl Container {
         handle_checkpointing_external_namespaces(&mut criu, &spec, LinuxNamespaceType::Pid)?;
 
         criu.dump().map_err(|err| {
-            tracing::error!(?err, id = ?self.id(), logfile = ?opts.image_path.join(CRIU_CHECKPOINT_LOG_FILE), "checkpointing container failed");
+            let criu_log = criu_was_started(&err).then(|| {
+                CriuLog::open(
+                    &opts.image_path,
+                    opts.work_path.as_deref(),
+                    CRIU_CHECKPOINT_LOG_FILE,
+                )
+            });
+            tracing::error!(%err, id = ?self.id(), "checkpointing container failed");
+            if let Some(criu_log) = criu_log {
+                criu_log.log_errors();
+            }
             LibcontainerError::Other(err.to_string())
         })?;
 

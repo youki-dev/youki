@@ -3,16 +3,17 @@
 //! This module provides shared functionality between container checkpoint and restore,
 //! following the patterns established by runc's CRIU integration.
 
-use std::fs::{DirBuilder, File};
-use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
+use std::collections::VecDeque;
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Take};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use libcgroups::common::CgroupSetup::{Hybrid, Legacy};
 use nix::sys::stat::fstat;
 use oci_spec::runtime::{LinuxNamespaceType, Spec};
-use rust_criu::Criu;
+use rust_criu::{Criu, CriuError};
 
 use crate::error::LibcontainerError;
 
@@ -284,6 +285,122 @@ pub(super) fn open_work_dir(work_path: &Path) -> Result<File, LibcontainerError>
     })
 }
 
+/// Return whether CRIU was started. Otherwise, a CRIU log can only be from an earlier run.
+pub(super) fn criu_was_started(err: &CriuError) -> bool {
+    !matches!(err, CriuError::SocketPair(_) | CriuError::Spawn { .. })
+}
+
+/// A CRIU log file. It is opened right after CRIU failed, so that its errors can still be
+/// logged when the file has been removed.
+pub(super) struct CriuLog {
+    path: PathBuf,
+    file: std::io::Result<Take<File>>,
+}
+
+impl CriuLog {
+    pub(super) fn open(image_path: &Path, work_path: Option<&Path>, log_file: &str) -> Self {
+        // CRIU writes the log to the work directory, or to the image directory without one.
+        let path = work_path.unwrap_or(image_path).join(log_file);
+        let file = Self::open_file(&path);
+        Self { path, file }
+    }
+
+    fn open_file(path: &Path) -> std::io::Result<Take<File>> {
+        // Opening a FIFO would block without O_NONBLOCK until there is a writer.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        // youki may log to the same file, so do not read the lines that it adds later.
+        Ok(file.take(metadata.len()))
+    }
+
+    /// Log the errors in the file, so that the reason of a failure is visible without
+    /// opening it.
+    ///
+    /// Ref: runc logCriuErrors() in criu_linux.go
+    pub(super) fn log_errors(self) {
+        let logfile = self.path;
+        let mut found = false;
+        let result = self.file.and_then(|file| {
+            for_each_criu_error_line(BufReader::new(file), |line| {
+                if !found {
+                    tracing::error!(?logfile, "--- Quoting criu log");
+                    found = true;
+                }
+                tracing::error!("{line}");
+            })
+        });
+        if found {
+            tracing::error!("---");
+        }
+        match result {
+            Err(err) => tracing::error!(?logfile, ?err, "failed to read criu log"),
+            Ok(()) if !found => tracing::error!(?logfile, "no errors found in criu log"),
+            Ok(()) => {}
+        }
+    }
+}
+
+/// Call `f` for the lines of a CRIU log that contain "Error", each with up to five
+/// preceding lines, prefixed with their line number. Gaps are marked with "...".
+///
+/// This is similar to the output of `grep -n -B5 Error`. Only the preceding lines are kept
+/// in memory, because the container can make the log large.
+fn for_each_criu_error_line(log: impl BufRead, mut f: impl FnMut(&str)) -> std::io::Result<()> {
+    const CONTEXT_LINES: usize = 5;
+
+    // Lines that were not passed to `f` yet, and may precede an error.
+    let mut context: VecDeque<String> = VecDeque::new();
+    let mut found = false;
+    let mut skipped = false;
+    for (i, line) in log.split(b'\n').enumerate() {
+        // The log contains names from the container, which may not be valid UTF-8.
+        let line = escape_non_printable(&String::from_utf8_lossy(&line?));
+        let line = format!("{}:{line}", i + 1);
+        if line.contains("Error") {
+            if found && skipped {
+                f("...");
+            }
+            for line in context.drain(..) {
+                f(&line);
+            }
+            f(&line);
+            found = true;
+            skipped = false;
+            continue;
+        }
+        context.push_back(line);
+        if context.len() > CONTEXT_LINES {
+            context.pop_front();
+            skipped = true;
+        }
+    }
+    Ok(())
+}
+
+/// Escape characters that are not printable, so that a name from the container cannot change
+/// how the line is displayed, e.g. overwrite its start with a carriage return.
+fn escape_non_printable(line: &str) -> String {
+    let mut escaped = String::with_capacity(line.len());
+    for c in line.chars() {
+        match c {
+            // CRIU indents with tabs. escape_debug() also escapes the others, although they
+            // are printable.
+            '\t' | '\\' | '\'' | '"' => escaped.push(c),
+            _ => escaped.extend(c.escape_debug()),
+        }
+    }
+    escaped
+}
+
 /// Return an error if the host is using cgroup v1 or hybrid mode.
 ///
 /// CRIU requires cgroup v2 (unified) for checkpoint/restore.  Pass the
@@ -377,6 +494,8 @@ pub(super) fn handle_restoring_namespaces(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -404,6 +523,121 @@ mod tests {
         assert_eq!(criu_ns_to_key("user"), "extRootUserNS");
         assert_eq!(criu_ns_to_key("cgroup"), "extRootCgroupNS");
         assert_eq!(criu_ns_to_key("time"), "extRootTimeNS");
+    }
+
+    // ── CriuLog ───────────────────────────────────────────────────────────────
+
+    fn read_criu_log(log: CriuLog) -> String {
+        let mut content = String::new();
+        log.file.unwrap().read_to_string(&mut content).unwrap();
+        content
+    }
+
+    #[test]
+    fn test_criu_log_open() {
+        let image = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(image.path().join("dump.log"), "image").unwrap();
+        std::fs::write(work.path().join("dump.log"), "work").unwrap();
+
+        let log = CriuLog::open(image.path(), None, "dump.log");
+        assert_eq!(read_criu_log(log), "image");
+        let log = CriuLog::open(image.path(), Some(work.path()), "dump.log");
+        assert_eq!(read_criu_log(log), "work");
+    }
+
+    #[test]
+    fn test_criu_log_changed_after_open() {
+        let image = tempfile::tempdir().unwrap();
+        let path = image.path().join("restore.log");
+        std::fs::write(&path, "Error 1\n").unwrap();
+
+        let log = CriuLog::open(image.path(), None, "restore.log");
+        // youki logs to the same file with --log, and the cleanup may remove it.
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(b"Error 2\n").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_criu_log(log), "Error 1\n");
+    }
+
+    #[test]
+    fn test_criu_log_open_fifo() {
+        let image = tempfile::tempdir().unwrap();
+        let path = image.path().join("restore.log");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        let log = CriuLog::open(image.path(), None, "restore.log");
+        assert_eq!(log.file.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    // ── criu_was_started ──────────────────────────────────────────────────────
+
+    #[test]
+    fn test_criu_was_started() {
+        let not_found = || std::io::Error::from(ErrorKind::NotFound);
+        assert!(!criu_was_started(&CriuError::SocketPair(not_found())));
+        assert!(!criu_was_started(&CriuError::Spawn {
+            path: "criu".to_string(),
+            source: not_found(),
+        }));
+        assert!(criu_was_started(&CriuError::RpcFailed {
+            resp_type: "RESTORE".to_string(),
+            cr_errno: 0,
+        }));
+    }
+
+    // ── for_each_criu_error_line ──────────────────────────────────────────────
+
+    fn criu_error_lines(log: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
+        for_each_criu_error_line(log, |line| lines.push(line.to_string())).unwrap();
+        lines
+    }
+
+    #[test]
+    fn test_criu_error_lines_without_error() {
+        assert!(criu_error_lines(b"").is_empty());
+        assert!(criu_error_lines(b"a\nWarn b\n").is_empty());
+    }
+
+    #[test]
+    fn test_criu_error_lines_with_context() {
+        // Lines 1, 2 and 10 are more than five lines before the next error.
+        let log = "1\n2\n3\n4\n5\n6\n7\nError 8\nError 9\n10\n11\n12\n13\n14\n15\nError 16\n17\n";
+        assert_eq!(
+            criu_error_lines(log.as_bytes()),
+            [
+                "3:3",
+                "4:4",
+                "5:5",
+                "6:6",
+                "7:7",
+                "8:Error 8",
+                "9:Error 9",
+                "...",
+                "11:11",
+                "12:12",
+                "13:13",
+                "14:14",
+                "15:15",
+                "16:Error 16",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_criu_error_lines_invalid_utf8() {
+        assert_eq!(criu_error_lines(b"Error \xff"), ["1:Error \u{fffd}"]);
+    }
+
+    #[test]
+    fn test_criu_error_lines_non_printable() {
+        assert_eq!(
+            criu_error_lines("Error\ta\rb\x1b[31m\u{202e}".as_bytes()),
+            ["1:Error\ta\\rb\\u{1b}[31m\\u{202e}"]
+        );
+        let printable = r#"1:Error "a" 'b' \c あ"#;
+        assert_eq!(criu_error_lines(&printable.as_bytes()[2..]), [printable]);
     }
 
     // ── resolve_mount_dest_in_rootfs ──────────────────────────────────────────

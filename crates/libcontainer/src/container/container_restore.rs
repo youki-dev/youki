@@ -16,9 +16,10 @@ use oci_spec::runtime::Spec;
 use rust_criu::rust_criu_protobuf::rpc::Criu_notify;
 
 use super::container_criu::{
-    CRIU_ROOT_DIR, CRIU_VERSION_MINIMUM, DESCRIPTORS_JSON, add_external_mount,
+    CRIU_ROOT_DIR, CRIU_VERSION_MINIMUM, CriuLog, DESCRIPTORS_JSON, add_external_mount,
     check_cgroup_v1_unsupported, check_criu_version, configure_criu_common_options,
-    handle_restoring_namespaces, open_image_dir, open_work_dir, resolve_mount_dest_in_rootfs,
+    criu_was_started, handle_restoring_namespaces, open_image_dir, open_work_dir,
+    resolve_mount_dest_in_rootfs,
 };
 use super::init_builder::InitContainerBuilder;
 use super::{Container, ContainerStatus};
@@ -36,6 +37,9 @@ pub enum RestoreError {
     Io(#[from] std::io::Error),
     #[error("criu error: {0}")]
     CriuError(String),
+    /// CRIU was run and failed, so there may be errors in its log.
+    #[error("{0}")]
+    CriuRestoreFailed(String),
 }
 
 struct RestoreContext {
@@ -211,18 +215,42 @@ impl Container {
             return Err(LibcontainerError::IncorrectStatus(self.status()));
         }
 
-        match self.do_restore(opts) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                // OCI spec Errors section requires that on failure the operation MUST leave
-                // the system in the same state as if it had never been attempted. Doing this
-                // outside do_restore() covers every early return, and guarantees
-                // do_restore()'s cleanup guard has already run so the state directory no
-                // longer holds a live bind mount.
-                let cleanup_err = self.cleanup_failed_restore().err();
-                Err(RestoreContainerError::new(err, cleanup_err).into())
-            }
+        self.do_restore(opts)
+            .map_err(|err| self.handle_restore_failure(opts, err))
+    }
+
+    /// Clean up after a failed restore, and log the CRIU errors if CRIU failed.
+    fn handle_restore_failure(
+        &self,
+        opts: &RestoreOptions,
+        err: LibcontainerError,
+    ) -> LibcontainerError {
+        // The cleanup removes the CRIU log if the work directory is in the state
+        // directory, so open it before.
+        let criu_log = matches!(
+            err,
+            LibcontainerError::Restore(RestoreError::CriuRestoreFailed(_))
+        )
+        .then(|| {
+            CriuLog::open(
+                &opts.image_path,
+                opts.work_path.as_deref(),
+                CRIU_RESTORE_LOG_FILE,
+            )
+        });
+
+        // OCI spec Errors section requires that on failure the operation MUST leave
+        // the system in the same state as if it had never been attempted. Doing this
+        // outside do_restore() covers every early return, and guarantees
+        // do_restore()'s cleanup guard has already run so the state directory no
+        // longer holds a live bind mount.
+        let cleanup_err = self.cleanup_failed_restore().err();
+        // This can block if nobody reads stderr, so it must come after the cleanup.
+        if let Some(criu_log) = criu_log {
+            tracing::error!(%err, id = ?self.id(), "restoring container failed");
+            criu_log.log_errors();
         }
+        RestoreContainerError::new(err, cleanup_err).into()
     }
 
     /// Kill the restored process and remove its cgroup, if any, and remove the container
@@ -455,13 +483,11 @@ impl Container {
         });
 
         let result = criu.restore().map_err(|err| {
-            // TODO: implement logCriuErrors equivalent: parse restore.log and extract
-            // lines containing "Error" (and surrounding context) for better diagnostics.
-            // Ref: runc logCriuErrors() in criu_linux.go
-            // CRIU writes the log to the work directory, or to the image directory without one.
-            let log_dir = opts.work_path.as_ref().unwrap_or(&opts.image_path);
-            tracing::error!(?err, id = ?self.id(), logfile = ?log_dir.join(CRIU_RESTORE_LOG_FILE), "restoring container failed");
-            LibcontainerError::Other(err.to_string())
+            if criu_was_started(&err) {
+                RestoreError::CriuRestoreFailed(err.to_string()).into()
+            } else {
+                LibcontainerError::Other(err.to_string())
+            }
         });
 
         // The post-restore callback saved the restored state both into the
@@ -821,6 +847,52 @@ mod tests {
             // The state of the existing container is untouched.
             assert_eq!(Container::load(tmp.path().into()).unwrap().status(), status);
         }
+    }
+
+    /// Handle a failed restore whose work directory is in the state directory, and return
+    /// what was logged.
+    fn log_of_failed_restore(err: LibcontainerError) -> String {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let work = root.join("work");
+        create_dir_all(&work).unwrap();
+        std::fs::write(work.join(CRIU_RESTORE_LOG_FILE), "Error from CRIU\n").unwrap();
+        let container = make_container(tmp.path(), &root);
+        let opts = RestoreOptions {
+            console_socket: None,
+            ext_unix_sk: false,
+            file_locks: false,
+            image_path: tmp.path().to_path_buf(),
+            manage_cgroups_mode: rust_criu::CgMode::SOFT,
+            shell_job: false,
+            tcp_established: false,
+            work_path: Some(work),
+        };
+
+        let log = tmp.path().join("youki.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Arc::new(File::create(&log).unwrap()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            container.handle_restore_failure(&opts, err)
+        });
+
+        assert!(!root.exists());
+        read_to_string(&log).unwrap()
+    }
+
+    #[test]
+    fn test_handle_restore_failure_logs_criu_errors() {
+        let err = RestoreError::CriuRestoreFailed("criu failed".to_string());
+        let log = log_of_failed_restore(err.into());
+        assert!(log.contains("1:Error from CRIU"), "{log}");
+    }
+
+    #[test]
+    fn test_handle_restore_failure_ignores_old_criu_log() {
+        let log = log_of_failed_restore(LibcontainerError::Other("not from CRIU".to_string()));
+        assert!(!log.contains("Error from CRIU"), "{log}");
     }
 
     #[test]
