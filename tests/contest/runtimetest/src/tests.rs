@@ -1054,6 +1054,27 @@ pub fn validate_process(spec: &Spec) {
     }
 }
 
+pub fn validate_process_env_order(spec: &Spec) {
+    let process = spec.process().as_ref().unwrap();
+    let spec_env = process.env().as_ref().unwrap();
+    let name = |env: &str| env.split('=').next().unwrap().to_owned();
+
+    // Only the last value of a variable that is set more than once is used.
+    let mut expected: Vec<String> = spec_env
+        .iter()
+        .enumerate()
+        .filter(|(i, env)| !spec_env[i + 1..].iter().any(|e| name(e) == name(env)))
+        .map(|(_, env)| env.to_owned())
+        .collect();
+    // The runtime adds HOME at the end if it is not in the spec.
+    expected.push(format!("HOME={}", env::var("HOME").unwrap_or_default()));
+
+    let actual: Vec<String> = env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    if actual != expected {
+        eprintln!("error due to environment order want {expected:?}, got {actual:?}")
+    }
+}
+
 pub fn validate_process_user(spec: &Spec) {
     let process = spec.process().as_ref().unwrap();
     let expected_uid = Uid::from(process.user().uid());

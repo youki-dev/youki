@@ -1,11 +1,16 @@
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
 use oci_spec::runtime::Spec;
 
 pub mod default;
 
 pub static EMPTY: Vec<String> = Vec::new();
+
+// The libc crate only declares `environ` for glibc.
+unsafe extern "C" {
+    static mut environ: *mut *mut libc::c_char;
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutorError {
@@ -90,11 +95,6 @@ pub trait Executor: CloneBoxExecutor {
         // Build the new environment here and point `environ` to it instead,
         // which doesn't need any lock.
 
-        // The libc crate only declares `environ` for glibc.
-        unsafe extern "C" {
-            static mut environ: *mut *mut libc::c_char;
-        }
-
         // Validate the spec's envs before touching the environment, so that an
         // invalid entry leaves it unchanged.
         let entries = envs
@@ -128,6 +128,44 @@ pub trait Executor: CloneBoxExecutor {
         unsafe { environ = new_environ.leak().as_mut_ptr() };
 
         Ok(())
+    }
+}
+
+/// Sort the environment of the current process into the order of `envs`. If a
+/// variable is in `envs` more than once, its last position counts, like in
+/// runc. Variables that aren't in `envs` are moved to the end.
+///
+/// `Executor::setup_envs` takes the variables as a `HashMap`, so their order is
+/// random after it. Restoring it here keeps that public signature, and works
+/// for executors that have their own `setup_envs` as well.
+///
+/// # Safety
+///
+/// Nothing else may access the environment of the process concurrently.
+pub(crate) unsafe fn sort_environ(envs: &[(String, String)]) {
+    let positions: HashMap<&[u8], usize> = envs
+        .iter()
+        .enumerate()
+        .map(|(position, (key, _))| (key.as_bytes(), position))
+        .collect();
+
+    // SAFETY: `environ` is either NULL or a NULL terminated array of NUL
+    // terminated strings, and the caller guarantees exclusive access to it.
+    // Like in `setup_envs`, no lock is taken here.
+    unsafe {
+        if environ.is_null() {
+            return;
+        }
+        let mut len = 0;
+        while !(*environ.add(len)).is_null() {
+            len += 1;
+        }
+
+        std::slice::from_raw_parts_mut(environ, len).sort_by_cached_key(|&entry| {
+            let entry = CStr::from_ptr(entry).to_bytes();
+            let key = entry.split(|&b| b == b'=').next().unwrap_or(entry);
+            positions.get(key).copied().unwrap_or(usize::MAX)
+        });
     }
 }
 
