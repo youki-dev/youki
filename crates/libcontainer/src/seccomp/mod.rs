@@ -301,6 +301,26 @@ pub fn initialize_seccomp(seccomp: &LinuxSeccomp) -> Result<Option<io::RawFd>> {
     // thread must have the CAP_SYS_ADMIN capability in its user namespace, or
     // the thread must already have the no_new_privs bit set.
     // Ref: https://man7.org/linux/man-pages/man2/seccomp.2.html
+    // Ensure unmentioned clone3 returns ENOSYS rather than the default EPERM
+    // when defaultErrnoRet is not explicitly set, so glibc falls back cleanly.
+    let has_clone3 = seccomp
+        .syscalls()
+        .iter()
+        .flatten()
+        .any(|s| s.names().iter().any(|n| n == "clone3"));
+    if !has_clone3
+        && seccomp.default_errno_ret().is_none()
+        && matches!(default_action, ScmpAction::Errno(e) if e != libc::ENOSYS)
+    {
+        if let Ok(clone3) = ScmpSyscall::from_name("clone3") {
+            ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3)
+                .map_err(|err| {
+                    tracing::error!("failed to add seccomp rule: {:?}. Syscall: clone3", &clone3);
+                    SeccompError::AddRule { source: err }
+                })?;
+        }
+    }
+
     ctx.load()
         .map_err(|err| SeccompError::LoadContext { source: err })?;
 
@@ -554,6 +574,132 @@ mod tests {
 
             Ok(())
         })?;
+
+        Ok(())
+    }
+
+    fn load_moby_seccomp_without_clone3(default_errno_ret: Option<u32>) -> Result<LinuxSeccomp> {
+        let fixture_path =
+            path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/seccomp/fixture/config.json");
+        let spec = oci_spec::runtime::Spec::load(fixture_path)
+            .context("Failed to load test spec for seccomp")?;
+        let mut seccomp = spec
+            .linux()
+            .as_ref()
+            .unwrap()
+            .seccomp()
+            .as_ref()
+            .unwrap()
+            .clone();
+        seccomp.set_default_errno_ret(default_errno_ret);
+        if let Some(syscalls) = seccomp.syscalls() {
+            let filtered: Vec<_> = syscalls
+                .iter()
+                .filter_map(|rule| {
+                    let names: Vec<String> = rule
+                        .names()
+                        .iter()
+                        .filter(|name| name.as_str() != "clone3")
+                        .cloned()
+                        .collect();
+                    if names.is_empty() {
+                        None
+                    } else {
+                        let mut rule = rule.clone();
+                        rule.set_names(names);
+                        Some(rule)
+                    }
+                })
+                .collect();
+            seccomp.set_syscalls(Some(filtered));
+        }
+        Ok(seccomp)
+    }
+
+    #[test]
+    #[serial]
+    fn test_seccomp_clone3_enosys_fallback_when_default_errno_ret_absent() -> Result<()> {
+        let seccomp_profile = load_moby_seccomp_without_clone3(None)?;
+
+        test_utils::test_in_child_process(|| {
+            let _ = prctl::set_no_new_privileges(true);
+            initialize_seccomp(&seccomp_profile).expect("failed to initialize seccomp");
+
+            let ret = unsafe {
+                libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)
+            };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if ret != -1 || errno != Some(libc::ENOSYS) {
+                Err(TestCallbackError::Custom(format!(
+                    "expected clone3 to return -1 with ENOSYS, got ret={ret}, errno={errno:?}"
+                )))?;
+            }
+
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_seccomp_clone3_preserves_explicit_default_errno_ret() -> Result<()> {
+        for expected_errno in [libc::EACCES, libc::EPERM] {
+            let seccomp_profile = load_moby_seccomp_without_clone3(Some(expected_errno as u32))?;
+
+            test_utils::test_in_child_process(|| {
+                let _ = prctl::set_no_new_privileges(true);
+                initialize_seccomp(&seccomp_profile).expect("failed to initialize seccomp");
+
+                let ret = unsafe {
+                    libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)
+                };
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if ret != -1 || errno != Some(expected_errno) {
+                    Err(TestCallbackError::Custom(format!(
+                        "expected clone3 to return -1 with errno {expected_errno}, got ret={ret}, errno={errno:?}"
+                    )))?;
+                }
+
+                Ok(())
+            })?;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_seccomp_explicit_clone3_rule_preserved_when_default_errno_ret_absent() -> Result<()> {
+        for expected_errno in [libc::EACCES, libc::EPERM] {
+            let mut seccomp_profile = load_moby_seccomp_without_clone3(None)?;
+            let mut syscalls = seccomp_profile.syscalls().clone().unwrap_or_default();
+            syscalls.push(
+                LinuxSyscallBuilder::default()
+                    .names(vec![String::from("clone3")])
+                    .action(LinuxSeccompAction::ScmpActErrno)
+                    .errno_ret(expected_errno as u32)
+                    .build()?,
+            );
+            seccomp_profile.set_syscalls(Some(syscalls));
+
+            test_utils::test_in_child_process(|| {
+                let _ = prctl::set_no_new_privileges(true);
+                initialize_seccomp(&seccomp_profile).expect("failed to initialize seccomp");
+
+                let ret = unsafe {
+                    libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)
+                };
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if ret != -1 || errno != Some(expected_errno) {
+                    Err(TestCallbackError::Custom(format!(
+                        "expected explicit clone3 rule to return -1 with errno {expected_errno}, got ret={ret}, errno={errno:?}"
+                    )))?;
+                }
+
+                Ok(())
+            })?;
+        }
 
         Ok(())
     }
