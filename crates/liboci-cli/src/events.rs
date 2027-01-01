@@ -219,6 +219,11 @@ mod tests {
         );
         // A point with no digits after it.
         assert_eq!(parse_interval("1.s").unwrap(), Duration::from_secs(1));
+        // Fraction digits past the i64 range are dropped.
+        assert_eq!(
+            parse_interval("0.92233720368547758080s").unwrap(),
+            Duration::from_nanos(922_337_203)
+        );
     }
 
     #[test]
@@ -277,6 +282,7 @@ mod tests {
             "2562048h",
             "9223372036854775807s",
             "9223372036854775807ns1ns",
+            "99999999999999999999s",
         ] {
             assert!(parse_interval(input).is_err(), "{input}");
         }
