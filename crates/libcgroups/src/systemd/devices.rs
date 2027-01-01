@@ -96,8 +96,9 @@ impl Devices {
 
         // Leave rules containing a deny to the existing eBPF emulator. Even a redundant
         // deny falls back to an empty DeviceAllow list, so the properties can differ from
-        // runc for deny-all + allow X + deny Y. Aligning rule folding with runc belongs to
-        // the FIXME in v2::devices::emulator and is outside this controller's scope.
+        // runc for deny-all + allow X + deny Y. The emulator keeps the rules unfolded on
+        // purpose (see v2::devices::emulator); folding them just for these properties is
+        // tracked in #3910.
         let has_deny_rule = emulator.rules.iter().any(|rule| !rule.allow());
 
         if emulator.default_allow && !has_deny_rule {

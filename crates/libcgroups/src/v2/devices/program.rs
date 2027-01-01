@@ -769,6 +769,60 @@ mod tests {
         builder.build().unwrap()
     }
 
+    // Checks reads and writes on char devices against a leading deny-all followed by `rules`.
+    // mknod is left out: in a container its result also depends on the default rules, which
+    // build_bpf_program does not add.
+    fn assert_char_read_write(rules: [LinuxDeviceCgroup; 2], expected: [(u32, u32, u64); 2]) {
+        let mut all_rules = vec![device_rule(LinuxDeviceType::A, None, None, "rwm", false)];
+        all_rules.extend(rules);
+
+        let prog = build_bpf_program(&Some(all_rules)).unwrap();
+        for (major, minor, expected) in expected {
+            for access in ["r", "w", "rw"] {
+                let ret = prog
+                    .execute(LinuxDeviceType::C, major, minor, access.to_string())
+                    .unwrap();
+                assert_eq!(ret, expected, "request {access} on c {major}:{minor}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_devices_deny_after_wildcard_allow() {
+        // runc rejects this list, see the comment on Emulator
+        assert_char_read_write(
+            [
+                device_rule(LinuxDeviceType::C, None, None, "rwm", true),
+                device_rule(LinuxDeviceType::C, Some(10), Some(229), "rwm", false),
+            ],
+            [(10, 229, 0), (3, 0, 1)],
+        );
+    }
+
+    #[test]
+    fn test_devices_wildcard_deny_after_allow() {
+        // runc still allows c 10:229 here, see the comment on Emulator
+        assert_char_read_write(
+            [
+                device_rule(LinuxDeviceType::C, Some(10), Some(229), "rwm", true),
+                device_rule(LinuxDeviceType::C, None, None, "rwm", false),
+            ],
+            [(10, 229, 0), (3, 0, 0)],
+        );
+    }
+
+    #[test]
+    fn test_devices_allow_after_wildcard_deny() {
+        // the same two rules the other way round: the later allow wins
+        assert_char_read_write(
+            [
+                device_rule(LinuxDeviceType::C, None, None, "rwm", false),
+                device_rule(LinuxDeviceType::C, Some(10), Some(229), "rwm", true),
+            ],
+            [(10, 229, 1), (3, 0, 0)],
+        );
+    }
+
     // Reference implementation of the per-access-bit semantics, without BPF:
     // each requested bit is decided by the last rule that covers it, bits no
     // rule covers get the default. An empty request is decided by the last
