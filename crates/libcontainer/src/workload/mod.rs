@@ -66,6 +66,17 @@ pub trait Executor: CloneBoxExecutor {
     /// Executes the workload
     fn exec(&self, spec: &Spec) -> Result<(), ExecutorError>;
 
+    /// Executors that run a workload in-process must call `notify_started` after
+    /// setup succeeds, just before entering the workload. For native executors
+    /// the kernel signals success by closing the notification pipe on exec.
+    fn exec_with_notify(
+        &self,
+        spec: &Spec,
+        _notify_started: &mut dyn FnMut(),
+    ) -> Result<(), ExecutorError> {
+        self.exec(spec)
+    }
+
     /// Validate if the spec can be executed by the executor. This step runs
     /// after the container init process is created, entered into the correct
     /// namespace and cgroups, and pivot_root into the rootfs. But this step

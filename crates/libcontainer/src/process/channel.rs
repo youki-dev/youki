@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
 use std::os::unix::prelude::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use nix::unistd::Pid;
@@ -58,11 +60,24 @@ impl ChannelError {
 
 pub fn main_channel() -> Result<(MainSender, MainReceiver), ChannelError> {
     let (sender, receiver) = channel::<Message>()?;
-    Ok((MainSender { sender }, MainReceiver { receiver }))
+    let sender = MainSender {
+        sender,
+        init_error_target: InitErrorTarget::Main,
+    };
+    Ok((sender, MainReceiver { receiver }))
 }
 
 pub struct MainSender {
     sender: Sender<Message>,
+    init_error_target: InitErrorTarget,
+}
+
+// The parent reads only the main channel until InitReady. Writing the exec
+// pipe as well can block the child indefinitely on a large startup error.
+enum InitErrorTarget {
+    Main,
+    Exec(File),
+    None,
 }
 
 impl MainSender {
@@ -117,8 +132,34 @@ impl MainSender {
         } else {
             self.sender.send(Message::InitReady)?;
         }
-
+        self.init_error_target = InitErrorTarget::None;
         Ok(())
+    }
+
+    pub(super) fn set_exec_notify(&mut self, pipe: File) {
+        self.init_error_target = InitErrorTarget::Exec(pipe);
+    }
+
+    pub(super) fn exec_started(&mut self) {
+        // Closing the writer signals success. A later workload error must
+        // not be reported as a failure to start it.
+        self.init_error_target = InitErrorTarget::None;
+    }
+
+    pub(super) fn report_init_error(&mut self, error: String) {
+        match std::mem::replace(&mut self.init_error_target, InitErrorTarget::None) {
+            InitErrorTarget::Main => {
+                if let Err(err) = self.exec_failed(error) {
+                    tracing::error!(?err, "failed sending error to main sender");
+                }
+            }
+            InitErrorTarget::Exec(mut pipe) => {
+                if let Err(err) = pipe.write_all(error.as_bytes()) {
+                    tracing::error!(?err, "failed to write to exec notify fd");
+                }
+            }
+            InitErrorTarget::None => {}
+        }
     }
 
     pub fn exec_failed(&mut self, err: String) -> Result<(), ChannelError> {
@@ -740,6 +781,28 @@ mod tests {
             }
         };
 
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_in_process_exec_signals_start_before_exit() -> Result<()> {
+        let (mut sender, mut receiver) = main_channel()?;
+        let (reader, writer) = unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK)?;
+        sender.init_ready(None)?;
+        sender.set_exec_notify(writer.into());
+        receiver.wait_for_init_ready()?;
+        sender.close()?;
+        receiver.close()?;
+
+        // InitReady alone must not release the caller waiting for exec.
+        let mut buf = [0];
+        assert_eq!(
+            unistd::read(&reader, &mut buf),
+            Err(nix::errno::Errno::EAGAIN)
+        );
+        sender.exec_started();
+        assert_eq!(unistd::read(&reader, &mut buf)?, 0);
         Ok(())
     }
 

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -9,7 +8,6 @@ use nix::unistd::Pid;
 use oci_spec::runtime::{Linux, LinuxNamespaceType, Spec};
 
 use crate::container::Container;
-use crate::hooks;
 use crate::network::network_device::dev_change_net_namespace;
 use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::fork::{self, CloneCb};
@@ -17,6 +15,7 @@ use crate::process::message::{Message, format_error_chain};
 use crate::process::{channel, container_intermediate_process};
 use crate::syscall::SyscallError;
 use crate::user_ns::UserNamespaceConfig;
+use crate::{hooks, utils};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessError {
@@ -163,12 +162,8 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
     // process.  The intermediate process should exit after this point.
     let init_pid = intermediate_main_receiver.wait_for_intermediate_ready()?;
 
-    // if file to write the pid to is specified, write pid of the child
-    if let Some(pid_file) = &container_args.pid_file {
-        if let Err(err) = fs::write(pid_file, format!("{init_pid}")) {
-            tracing::warn!("failed to write pid to file: {err}");
-        }
-    }
+    // The init container's pid must be available to runtime hooks.
+    utils::write_pid_file(container_args.pid_file.as_deref(), init_pid);
 
     let mut sequence =
         InitRequestSequence::new(container_args.container_type, &container_args.spec);

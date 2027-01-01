@@ -11,6 +11,14 @@ pub struct WasmtimeExecutor {}
 
 impl Executor for WasmtimeExecutor {
     fn exec(&self, spec: &Spec) -> Result<(), ExecutorError> {
+        self.exec_with_notify(spec, &mut || {})
+    }
+
+    fn exec_with_notify(
+        &self,
+        spec: &Spec,
+        notify_started: &mut dyn FnMut(),
+    ) -> Result<(), ExecutorError> {
         if !can_handle(spec) {
             return Err(ExecutorError::CantHandle(EXECUTOR_NAME));
         }
@@ -79,16 +87,21 @@ impl Executor for WasmtimeExecutor {
             tracing::error!(err = ?err, "wasm module could not be instantiated");
             ExecutorError::Other("wasm module could not be instantiated".to_string())
         })?;
-        let start = instance.get_func(&mut store, "_start").ok_or_else(|| {
-            ExecutorError::Other("could not retrieve wasm module main function".into())
-        })?;
+        let start = instance
+            .get_typed_func::<(), ()>(&mut store, "_start")
+            .map_err(|err| {
+                ExecutorError::Other(format!(
+                    "could not retrieve wasm module main function: {err}"
+                ))
+            })?;
 
-        start.call(&mut store, &[], &mut []).map_err(|err| {
-            match err.downcast_ref::<I32Exit>() {
+        notify_started();
+        start
+            .call(&mut store, ())
+            .map_err(|err| match err.downcast_ref::<I32Exit>() {
                 Some(exit) => std::process::exit(exit.0),
                 None => ExecutorError::Execution(err.into()),
-            }
-        })?;
+            })?;
 
         std::process::exit(0)
     }
@@ -118,4 +131,42 @@ fn can_handle(spec: &Spec) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use libcontainer::oci_spec::runtime::{ProcessBuilder, SpecBuilder};
+
+    use super::*;
+
+    #[test]
+    fn notify_only_when_entering_wasm() -> anyhow::Result<()> {
+        let module = tempfile::Builder::new().suffix(".wat").tempfile_in(".")?;
+        let name = module.path().file_name().unwrap().to_string_lossy();
+        let spec = SpecBuilder::default()
+            .annotations(HashMap::from([("run.oci.handler".into(), "wasm".into())]))
+            .process(
+                ProcessBuilder::default()
+                    .args(vec![name.into_owned()])
+                    .build()?,
+            )
+            .build()?;
+
+        // A missing entry point is a startup failure. A trap inside _start
+        // is a workload failure, after the parent should have the PID.
+        for (wat, expected) in [
+            ("(module)", false),
+            (r#"(module (func (export "_start") unreachable))"#, true),
+        ] {
+            fs::write(module.path(), wat)?;
+            let mut started = false;
+            let result = get_executor().exec_with_notify(&spec, &mut || started = true);
+            assert!(result.is_err());
+            assert_eq!(started, expected, "{wat}: {result:?}");
+        }
+        Ok(())
+    }
 }
