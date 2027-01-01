@@ -2,7 +2,8 @@ use anyhow::Result;
 
 #[cfg(feature = "cgroupsv2_devices")]
 mod bpf {
-    use std::os::unix::io::AsRawFd;
+    use std::ffi::CStr;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::path::Path;
 
     use anyhow::{Result, bail};
@@ -12,7 +13,7 @@ mod bpf {
     use nix::sys::stat::Mode;
     use oci_spec::runtime::LinuxDeviceCgroup;
 
-    const LICENSE: &str = "Apache";
+    const LICENSE: &CStr = c"Apache";
     fn cli() -> Command {
         clap::Command::new("bpf")
             .version("0.1")
@@ -59,20 +60,20 @@ mod bpf {
         )?;
         match matches.subcommand() {
             Some(("query", _)) => {
-                let progs = bpf::prog::query(cgroup_fd.as_raw_fd())?;
+                let progs = bpf::prog::query(cgroup_fd.as_fd())?;
                 for prog in &progs {
-                    println!("prog: id={}, fd={}", prog.id, prog.fd);
+                    println!("prog: id={}, fd={}", prog.id, prog.fd.as_raw_fd());
                 }
             }
             Some(("detach", submatch)) => {
                 let prog_id = submatch.get_one::<String>("id").unwrap().parse::<u32>()?;
-                let progs = bpf::prog::query(cgroup_fd.as_raw_fd())?;
+                let progs = bpf::prog::query(cgroup_fd.as_fd())?;
                 let prog = progs.iter().find(|v| v.id == prog_id);
                 if prog.is_none() {
                     bail!("can't get prog fd by prog id");
                 }
 
-                bpf::prog::detach2(prog.unwrap().fd, cgroup_fd.as_raw_fd())?;
+                bpf::prog::detach2(prog.unwrap().fd.as_fd(), cgroup_fd.as_fd())?;
                 println!("detach ok");
             }
             Some(("attach", submatch)) => {
@@ -82,7 +83,7 @@ mod bpf {
                 emulator.add_rules(&rules);
                 let prog = program::Program::from_rules(&emulator.rules, emulator.default_allow)?;
                 let prog_fd = bpf::prog::load(LICENSE, prog.bytecodes())?;
-                bpf::prog::attach(prog_fd, cgroup_fd.as_raw_fd())?;
+                bpf::prog::attach(prog_fd.as_fd(), cgroup_fd.as_fd())?;
                 println!("attach ok");
             }
 

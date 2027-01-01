@@ -1,4 +1,5 @@
-use std::os::unix::io::AsRawFd;
+use std::ffi::CStr;
+use std::os::fd::AsFd;
 use std::path::Path;
 
 #[cfg(test)]
@@ -15,7 +16,7 @@ use super::*;
 use crate::common::ControllerOpt;
 use crate::v2::controller::Controller;
 
-const LICENSE: &str = "Apache";
+const LICENSE: &CStr = c"Apache";
 
 pub struct Devices {}
 
@@ -93,13 +94,15 @@ impl Devices {
         )?;
 
         // collect the programs attached to this cgroup
-        let old_progs = bpf_prog::query(fd.as_raw_fd())?;
+        let old_progs = bpf_prog::query(fd.as_fd())?;
         // attach our new program
-        bpf_prog::attach(prog_fd, fd.as_raw_fd())?;
+        bpf_prog::attach(prog_fd.as_fd(), fd.as_fd())?;
         // detach all previous programs
-        for old_prog in old_progs {
-            bpf_prog::detach2(old_prog.fd, fd.as_raw_fd())?;
+        for old_prog in &old_progs {
+            bpf_prog::detach2(old_prog.fd.as_fd(), fd.as_fd())?;
         }
+        // `prog_fd` and the fds of `old_progs` are closed here and on every early return; the
+        // attached program stays attached to the cgroup.
 
         Ok(())
     }
@@ -107,7 +110,8 @@ impl Devices {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::io::RawFd;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, OwnedFd};
 
     use bpf::mock_prog;
     use oci_spec::runtime::{LinuxDeviceCgroupBuilder, LinuxDeviceType};
@@ -115,6 +119,11 @@ mod tests {
 
     use super::*;
     use crate::test::setup;
+
+    /// A real file descriptor to stand for a bpf one, so dropping it closes nothing else.
+    fn any_fd() -> OwnedFd {
+        File::open("/dev/null").expect("open /dev/null").into()
+    }
 
     #[test]
     #[serial(bpf)] // mock contexts are shared
@@ -125,7 +134,9 @@ mod tests {
             .typ(LinuxDeviceType::A)
             .build()
             .unwrap();
-        let file_descriptor: RawFd = 6;
+        let prog_fd = any_fd();
+        let prog_raw = prog_fd.as_raw_fd();
+        let mut prog_fd = Some(prog_fd);
 
         // expect
         let bump_memlock_rlimit = mock_prog::bump_memlock_rlimit_context();
@@ -136,9 +147,14 @@ mod tests {
         bump_memlock_rlimit.expect().once().returning(|| Ok(()));
         load.expect()
             .once()
-            .returning(move |_, _| Ok(file_descriptor));
+            .withf(|license, _| license == LICENSE)
+            .returning(move |_, _| Ok(prog_fd.take().unwrap()));
         query.expect().once().returning(|_| Ok(vec![]));
-        attach.expect().once().returning(|_, _| Ok(()));
+        attach
+            .expect()
+            .once()
+            .withf(move |prog, _| prog.as_raw_fd() == prog_raw)
+            .returning(|_, _| Ok(()));
         detach2.expect().never();
 
         // act
@@ -154,7 +170,9 @@ mod tests {
             .typ(LinuxDeviceType::A)
             .build()
             .unwrap();
-        let file_descriptor: RawFd = 6;
+        let prog_fd = any_fd();
+        let prog_raw = prog_fd.as_raw_fd();
+        let mut prog_fd = Some(prog_fd);
 
         // expect: the limit cannot be raised, and the program is still loaded and attached
         let bump_memlock_rlimit = mock_prog::bump_memlock_rlimit_context();
@@ -167,9 +185,14 @@ mod tests {
             .returning(|| Err(BpfError::FailedToIncreaseRLimit));
         load.expect()
             .once()
-            .returning(move |_, _| Ok(file_descriptor));
+            .withf(|license, _| license == LICENSE)
+            .returning(move |_, _| Ok(prog_fd.take().unwrap()));
         query.expect().once().returning(|_| Ok(vec![]));
-        attach.expect().once().returning(|_, _| Ok(()));
+        attach
+            .expect()
+            .once()
+            .withf(move |prog, _| prog.as_raw_fd() == prog_raw)
+            .returning(|_, _| Ok(()));
 
         // act
         Devices::apply_devices(tmp.path(), &Some(vec![a_type])).expect("Could not apply devices");
@@ -184,11 +207,15 @@ mod tests {
             .typ(LinuxDeviceType::A)
             .build()
             .unwrap();
-        let file_descriptor: RawFd = 6;
+        let prog_fd = any_fd();
+        let prog_raw = prog_fd.as_raw_fd();
+        let mut prog_fd = Some(prog_fd);
         let existing_program_1 = bpf::ProgramInfo {
-            id: u32::default(),
-            fd: i32::default(),
+            id: 1,
+            fd: any_fd(),
         };
+        let existing_raw = existing_program_1.fd.as_raw_fd();
+        let mut existing_program_1 = Some(existing_program_1);
 
         // expect
         let bump_memlock_rlimit = mock_prog::bump_memlock_rlimit_context();
@@ -199,13 +226,22 @@ mod tests {
         bump_memlock_rlimit.expect().once().returning(|| Ok(()));
         load.expect()
             .once()
-            .returning(move |_, _| Ok(file_descriptor));
+            .withf(|license, _| license == LICENSE)
+            .returning(move |_, _| Ok(prog_fd.take().unwrap()));
         query
             .expect()
             .once()
-            .returning(move |_| Ok(vec![existing_program_1.clone()]));
-        attach.expect().once().returning(|_, _| Ok(()));
-        detach2.expect().once().returning(|_, _| Ok(()));
+            .returning(move |_| Ok(vec![existing_program_1.take().unwrap()]));
+        attach
+            .expect()
+            .once()
+            .withf(move |prog, _| prog.as_raw_fd() == prog_raw)
+            .returning(|_, _| Ok(()));
+        detach2
+            .expect()
+            .once()
+            .withf(move |prog, _| prog.as_raw_fd() == existing_raw)
+            .returning(|_, _| Ok(()));
 
         // act
         Devices::apply_devices(tmp.path(), &Some(vec![a_type])).expect("Could not apply devices");
