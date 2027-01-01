@@ -47,7 +47,14 @@ pub enum ProcessError {
 
 type Result<T> = std::result::Result<T, ProcessError>;
 
-pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Option<OwnedFd>)> {
+/// Sets `init_created` once the intermediate process reports the forked init's
+/// pid. That happens before this process runs the prestart and createRuntime
+/// hooks. A caller can then tell whether a failure left a container process
+/// behind.
+pub fn container_main_process(
+    container_args: &ContainerArgs,
+    init_created: &mut bool,
+) -> Result<(Pid, Option<OwnedFd>)> {
     // We use a set of channels to communicate between parent and child process.
     // Each channel is uni-directional. Because we will pass these channel to
     // cloned process, we have to be deligent about closing any unused channel.
@@ -162,6 +169,7 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
     // The intermediate process will send the init pid once it forks the init
     // process.  The intermediate process should exit after this point.
     let init_pid = intermediate_main_receiver.wait_for_intermediate_ready()?;
+    *init_created = true;
 
     // if file to write the pid to is specified, write pid of the child
     if let Some(pid_file) = &container_args.pid_file {

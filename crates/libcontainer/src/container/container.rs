@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use nix::unistd::Pid;
+use procfs::ProcError;
 use procfs::process::Process;
 
 use crate::config::YoukiConfig;
@@ -104,6 +105,15 @@ impl Container {
         self
     }
 
+    pub(crate) fn init_process_start(&self) -> Option<u64> {
+        self.state.init_process_start
+    }
+
+    pub(crate) fn set_init_process_start(&mut self, start: Option<u64>) -> &mut Self {
+        self.state.init_process_start = start;
+        self
+    }
+
     pub fn created(&self) -> Option<DateTime<Utc>> {
         self.state.created
     }
@@ -177,26 +187,59 @@ impl Container {
         self
     }
 
+    /// Whether `pid` still names the init process that `create` recorded.
+    /// `Some(false)` when the pid has no `/proc` entry, or its start time is
+    /// not the recorded one. That happens after the pid was reused.
+    /// `None` when it cannot tell: the state records no start time, or
+    /// `/proc` could not be read. A state saved by an older youki has no
+    /// start time, nor does one whose `create` could not read it.
+    pub(crate) fn is_init_process(&self, pid: Pid) -> Option<bool> {
+        let recorded = self.init_process_start()?;
+        match Process::new(pid.as_raw()).and_then(|process| process.stat()) {
+            Ok(stat) => Some(stat.starttime == recorded),
+            Err(ProcError::NotFound(_)) => Some(false),
+            Err(_) => None,
+        }
+    }
+
     pub fn refresh_status(&mut self) -> Result<(), LibcontainerError> {
         let new_status = match self.pid() {
             Some(pid) => {
                 // Note that Process::new does not spawn a new process
                 // but instead creates a new Process structure, and fill
                 // it with information about the process with given pid
-                if let Ok(proc) = Process::new(pid.as_raw()) {
-                    use procfs::process::ProcState;
+                match Process::new(pid.as_raw()) {
+                    // No `/proc` entry: init has exited.
+                    Err(ProcError::NotFound(_)) => ContainerStatus::Stopped,
+                    Err(err) => return Err(err.into()),
+                    Ok(proc) => {
+                        use procfs::process::ProcState;
 
-                    match proc.stat()?.state()? {
-                        ProcState::Zombie | ProcState::Dead => ContainerStatus::Stopped,
-                        _ => match self.status() {
-                            ContainerStatus::Creating
-                            | ContainerStatus::Created
-                            | ContainerStatus::Paused => self.status(),
-                            _ => ContainerStatus::Running,
-                        },
+                        // One read gives both the start time and the state, so
+                        // both describe the same process.
+                        match proc.stat() {
+                            // Init has exited since `Process::new` found it.
+                            Err(ProcError::NotFound(_)) => ContainerStatus::Stopped,
+                            Err(err) => return Err(err.into()),
+                            // Init has exited, and another process now holds its pid.
+                            Ok(stat)
+                                if self
+                                    .init_process_start()
+                                    .is_some_and(|start| start != stat.starttime) =>
+                            {
+                                ContainerStatus::Stopped
+                            }
+                            Ok(stat) => match stat.state()? {
+                                ProcState::Zombie | ProcState::Dead => ContainerStatus::Stopped,
+                                _ => match self.status() {
+                                    ContainerStatus::Creating
+                                    | ContainerStatus::Created
+                                    | ContainerStatus::Paused => self.status(),
+                                    _ => ContainerStatus::Running,
+                                },
+                            },
+                        }
                     }
-                } else {
-                    ContainerStatus::Stopped
                 }
             }
             None => ContainerStatus::Stopped,
