@@ -62,6 +62,9 @@ pub trait CloneBoxExecutor {
     fn clone_box(&self) -> Box<dyn Executor>;
 }
 
+/// The runtime clears the inherited host environment before cloning init.
+/// An executor that needs host settings must capture them before building
+/// the container. Use the spec for the workload's environment in `validate`.
 pub trait Executor: CloneBoxExecutor {
     /// Executes the workload
     fn exec(&self, spec: &Spec) -> Result<(), ExecutorError>;
@@ -76,8 +79,6 @@ pub trait Executor: CloneBoxExecutor {
     /// This step runs after the container init process is created, entered
     /// into the correct namespace and cgroups, and pivot_root into the rootfs.
     /// But this step runs before waiting for the container start signal.
-    /// The host's environment variables are not cleared yet at this point.
-    /// They should be cleared explicitly if needed.
     fn setup_envs(&self, envs: HashMap<String, String>) -> Result<(), ExecutorSetEnvsError> {
         // The default implementation resets the process env based on the OCI spec.
         //

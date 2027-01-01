@@ -8,8 +8,8 @@ use oci_spec::runtime::{
 };
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
-use crate::utils::test_inside_container;
-use crate::utils::test_utils::CreateOptions;
+use crate::utils::test_utils::{ContainerData, CreateOptions, check_container_created};
+use crate::utils::{is_runtime_youki, test_inside_container, test_outside_container};
 
 fn create_spec() -> Result<Spec> {
     let mut process = ProcessBuilder::default()
@@ -126,6 +126,32 @@ fn process_cwd_missing_test() -> TestResult {
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
+// Inspect our own container while init is waiting for start. After exec the
+// kernel would report the workload's environment even on an unfixed runtime.
+pub(crate) fn check_init_environment(data: ContainerData) -> TestResult {
+    test_result!(check_container_created(&data));
+    let pid = test_result!(
+        data.state
+            .and_then(|state| state.pid)
+            .context("missing init pid")
+    );
+    let env =
+        test_result!(fs::read(format!("/proc/{pid}/environ")).context("read init environment"));
+    if env.is_empty() || env.iter().any(|&byte| byte != 0) {
+        return TestResult::Failed(anyhow::anyhow!(
+            "expected a nonempty, zeroed initial environment"
+        ));
+    }
+    TestResult::Passed
+}
+
+fn host_env_before_start() -> TestResult {
+    if !is_runtime_youki() {
+        return TestResult::Skipped("checks Youki's init environment before exec".into());
+    }
+    test_outside_container(&Spec::default(), &check_init_environment)
+}
+
 pub fn get_process_test() -> TestGroup {
     let mut process_test_group = TestGroup::new("process");
 
@@ -140,6 +166,10 @@ pub fn get_process_test() -> TestGroup {
     );
     process_test_group.add(vec![
         Box::new(test),
+        Box::new(Test::new(
+            "host_env_before_start",
+            Box::new(host_env_before_start),
+        )),
         Box::new(cwd_user_only_test),
         Box::new(cwd_missing_test),
     ]);

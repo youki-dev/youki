@@ -11,7 +11,7 @@ use super::init::process as init_process;
 use crate::error::MissingSpecError;
 use crate::namespaces::Namespaces;
 use crate::process::message::format_error_chain;
-use crate::process::{channel, cpu_affinity, fork};
+use crate::process::{channel, cpu_affinity, fork, host_env};
 use crate::utils::rootless_required;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +28,8 @@ pub enum IntermediateProcessError {
     Cgroup(String),
     #[error(transparent)]
     Procfs(#[from] procfs::ProcError),
+    #[error(transparent)]
+    Pathrs(#[from] pathrs::error::Error),
     #[error("exec notify failed")]
     ExecNotify(#[source] nix::Error),
     #[error(transparent)]
@@ -98,6 +100,13 @@ pub fn container_intermediate_process(
         linux.resources().as_ref(),
         matches!(args.container_type, ContainerType::InitContainer),
     )?;
+
+    // The systemd manager needs the host environment to reach D-Bus. Drop
+    // it after cgroup setup, before entering any container namespace or
+    // cloning init, which runs createContainer hooks before setup_envs.
+    // SAFETY: this single-threaded child has its own copy of the parent's
+    // address space and no longer needs the initial environment.
+    unsafe { host_env::erase()? };
 
     // setting CPU affinity for tenant container after cgroup move
     if matches!(args.container_type, ContainerType::TenantContainer { .. }) {

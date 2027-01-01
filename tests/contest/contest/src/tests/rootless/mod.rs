@@ -1,6 +1,7 @@
 // Run with `contest run --rootless` as a non-root user.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -15,7 +16,10 @@ use oci_spec::runtime::{
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
 use crate::utils::test_utils::{CreateOptions, check_container_created};
-use crate::utils::{is_cgroup_v2, is_runtime_runc, test_inside_container, test_outside_container};
+use crate::utils::{
+    is_cgroup_v2, is_runtime_runc, is_runtime_youki, test_inside_container, test_outside_container,
+    test_outside_container_with_options,
+};
 
 // Asks the kernel instead of reading sysctls. The limit can come from
 // kernel.unprivileged_userns_clone, from user.max_user_namespaces of this or any ancestor
@@ -113,6 +117,24 @@ fn create_start_test() -> TestResult {
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
+fn systemd_host_env_before_start() -> TestResult {
+    if !is_runtime_youki() {
+        return TestResult::Skipped("checks Youki's init environment before exec".into());
+    }
+    if let Some(reason) = missing_prerequisite() {
+        return TestResult::Skipped(reason.to_string());
+    }
+    // Creating the scope needs the host environment to reach the user bus.
+    let spec = Spec::rootless(geteuid().as_raw(), getegid().as_raw());
+    let args = [OsStr::new("--systemd-cgroup")];
+    let options = CreateOptions::default().with_global_args(&args);
+    test_outside_container_with_options(
+        &spec,
+        &options,
+        &crate::tests::process::check_init_environment,
+    )
+}
+
 fn namespace_access_before_start() -> TestResult {
     if let Some(reason) = missing_prerequisite() {
         return TestResult::Skipped(reason.to_string());
@@ -202,6 +224,10 @@ pub fn get_rootless_test() -> TestGroup {
     );
     test_group.add(vec![
         Box::new(test),
+        Box::new(Test::new(
+            "systemd_host_env_before_start",
+            Box::new(systemd_host_env_before_start),
+        )),
         Box::new(namespace_access),
         Box::new(subordinate_root_gid),
     ]);
