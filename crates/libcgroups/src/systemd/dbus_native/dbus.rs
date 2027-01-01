@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::io::IoSlice;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::socket;
 use nix::sys::time::TimeVal;
 
@@ -31,6 +33,10 @@ const SYSTEMD_PRIVATE_SOCKET: &str = "/run/systemd/private";
 /// deadline, leaving the same indefinite-block risk open (runc issue #3904).
 /// This SO_RCVTIMEO approach is youki's equivalent fix.
 const RECV_TIMEOUT_SECS: i64 = 10;
+
+/// How long to wait for a reply on the systemd private socket before sending another
+/// Ping. It doubles after each one. See DbusConnection::sync_after_begin().
+const SYNC_PING_INTERVAL: Duration = Duration::from_millis(10);
 
 const DEVICE_ALLOW: &str = "DeviceAllow";
 
@@ -321,7 +327,93 @@ impl DbusConnection {
         // self.id remains None; send_message already handles None by omitting the Sender header.
         let mut conn = Self::connect(addr, system)?;
         conn.auth(0)?;
+        conn.sync_after_begin()?;
         Ok(conn)
+    }
+
+    /// Make sure systemd processes messages on this connection before the first real call.
+    ///
+    /// BEGIN has no reply. If systemd reads BEGIN and the message after it in one go, it
+    /// keeps that message in its buffer and does not process it until more data arrives.
+    /// So send Pings until one gets a reply. A delayed systemd may read the second Ping
+    /// together with BEGIN as well, and whether that is enough to wake it up depends on the
+    /// size of its read buffer.
+    ///
+    /// Every Ping is answered in the end, and all replies are read here. Otherwise the next
+    /// call would take a leftover reply as its own.
+    fn sync_after_begin(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(RECV_TIMEOUT_SECS as u64);
+        let mut interval = SYNC_PING_INTERVAL;
+        let mut next_ping = Instant::now() + interval;
+        let mut replied = false;
+
+        self.send_ping()?;
+        let mut pending_replies = 1;
+
+        while pending_replies > 0 {
+            if !replied {
+                let left = next_ping.saturating_duration_since(Instant::now());
+                if left.is_zero() || !self.wait_readable(left)? {
+                    if Instant::now() >= deadline {
+                        // Same as a recv() timeout, so that the caller reconnects.
+                        return Err(Errno::EAGAIN.into());
+                    }
+                    tracing::debug!("no reply to ping from systemd, sending another one");
+                    self.send_ping()?;
+                    pending_replies += 1;
+                    interval *= 2;
+                    next_ping = deadline.min(Instant::now() + interval);
+                    continue;
+                }
+            }
+
+            let msg = Message::deserialize(&self.read_one_message()?, &mut 0)?;
+            // An error is also a reply. systemd also sends signals here, and they do not
+            // mean that the Ping was processed.
+            if matches!(
+                msg.preamble.mtype,
+                MessageType::MethodReturn | MessageType::Error
+            ) {
+                replied = true;
+                pending_replies -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait until the socket has data to read. Returns false if there is none in time.
+    fn wait_readable(&self, timeout: Duration) -> Result<bool> {
+        let timeout = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
+        let mut fds = [PollFd::new(self.socket.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, timeout) {
+            Ok(n) => Ok(n > 0),
+            // The caller only sends an extra Ping in this case, which is harmless.
+            Err(Errno::EINTR) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Send org.freedesktop.DBus.Peer.Ping without waiting for the reply.
+    fn send_ping(&self) -> Result<()> {
+        let headers = vec![
+            Header {
+                kind: HeaderKind::Path,
+                value: HeaderValue::String("/org/freedesktop/systemd1".to_string()),
+            },
+            Header {
+                kind: HeaderKind::Destination,
+                value: HeaderValue::String("org.freedesktop.systemd1".to_string()),
+            },
+            Header {
+                kind: HeaderKind::Interface,
+                value: HeaderValue::String("org.freedesktop.DBus.Peer".to_string()),
+            },
+            Header {
+                kind: HeaderKind::Member,
+                value: HeaderValue::String("Ping".to_string()),
+            },
+        ];
+        self.write_message(MessageType::MethodCall, headers, vec![])
     }
 
     /// Read exactly `buf.len()` bytes from the socket, retrying on EINTR.
@@ -390,26 +482,10 @@ impl DbusConnection {
     pub fn send_message(
         &self,
         mtype: MessageType,
-        mut headers: Vec<Header>,
+        headers: Vec<Header>,
         body: Vec<u8>,
     ) -> Result<Vec<Message>> {
-        if let Some(s) = &self.id {
-            headers.push(Header {
-                kind: HeaderKind::Sender,
-                value: HeaderValue::String(s.clone()),
-            });
-        }
-
-        let message = Message::new(mtype, self.get_msg_id(), headers, body);
-        let serialized = message.serialize();
-
-        socket::sendmsg::<()>(
-            self.socket.as_raw_fd(),
-            &[IoSlice::new(&serialized)],
-            &[],
-            socket::MsgFlags::empty(),
-            None,
-        )?;
+        self.write_message(mtype, headers, body)?;
 
         let mut ret = Vec::new();
 
@@ -436,6 +512,33 @@ impl DbusConnection {
             // Signal or other unsolicited message — keep reading.
         }
         Ok(ret)
+    }
+
+    /// Serialize a message and write it to the socket, without reading any reply.
+    fn write_message(
+        &self,
+        mtype: MessageType,
+        mut headers: Vec<Header>,
+        body: Vec<u8>,
+    ) -> Result<()> {
+        if let Some(s) = &self.id {
+            headers.push(Header {
+                kind: HeaderKind::Sender,
+                value: HeaderValue::String(s.clone()),
+            });
+        }
+
+        let message = Message::new(mtype, self.get_msg_id(), headers, body);
+        let serialized = message.serialize();
+
+        socket::sendmsg::<()>(
+            self.socket.as_raw_fd(),
+            &[IoSlice::new(&serialized)],
+            &[],
+            socket::MsgFlags::empty(),
+            None,
+        )?;
+        Ok(())
     }
 
     /// function to manage the message counter
@@ -844,6 +947,111 @@ mod tests {
                 "invalid masks must be rejected before sending a request"
             );
         }
+    }
+
+    /// Reads one method call and returns its serial and member.
+    fn read_call(connection: &DbusConnection) -> (u32, String) {
+        let bytes = connection.read_one_message().unwrap();
+        let request = Message::deserialize(&bytes, &mut 0).unwrap();
+        let member = request
+            .headers
+            .iter()
+            .find_map(|header| match (&header.kind, &header.value) {
+                (HeaderKind::Member, HeaderValue::String(member)) => Some(member.clone()),
+                _ => None,
+            })
+            .unwrap();
+        (request.serial, member)
+    }
+
+    fn write_reply(server: &mut UnixStream, serial: u32) {
+        let reply = Message::new(
+            MessageType::MethodReturn,
+            serial,
+            vec![Header {
+                kind: HeaderKind::ReplySerial,
+                value: HeaderValue::U32(serial),
+            }],
+            vec![],
+        );
+        server.write_all(&reply.serialize()).unwrap();
+    }
+
+    /// Runs sync_after_begin() against a peer that sends `signals` signals and answers only
+    /// after `pings` pings, then checks that the next call gets its own reply. The peer
+    /// accepts more pings than that, as a slow machine may send them.
+    fn check_sync_after_begin(signals: usize, pings: usize) {
+        let (client, mut server) = property_test_pair();
+        let peer = std::thread::spawn(move || {
+            let connection = DbusConnection::for_test(server.try_clone().unwrap().into());
+            for _ in 0..signals {
+                let signal = Message::new(MessageType::Signal, 1, vec![], vec![]);
+                server.write_all(&signal.serialize()).unwrap();
+            }
+            let mut serials = Vec::new();
+            for _ in 0..pings {
+                let (serial, member) = read_call(&connection);
+                assert_eq!(member, "Ping");
+                serials.push(serial);
+            }
+            for serial in serials {
+                write_reply(&mut server, serial);
+            }
+
+            loop {
+                let (serial, member) = read_call(&connection);
+                write_reply(&mut server, serial);
+                if member != "Ping" {
+                    assert_eq!(member, "ResetFailedUnit");
+                    return serial;
+                }
+            }
+        });
+
+        let connection = DbusConnection::for_test(client.into());
+        connection.sync_after_begin().unwrap();
+        let replies = connection
+            .send_message(
+                MessageType::MethodCall,
+                vec![
+                    Header {
+                        kind: HeaderKind::Path,
+                        value: HeaderValue::String("/org/freedesktop/systemd1".into()),
+                    },
+                    Header {
+                        kind: HeaderKind::Member,
+                        value: HeaderValue::String("ResetFailedUnit".into()),
+                    },
+                ],
+                vec![],
+            )
+            .unwrap();
+        let serial = peer.join().unwrap();
+
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].headers.iter().any(|header| {
+            header.kind == HeaderKind::ReplySerial && header.value == HeaderValue::U32(serial)
+        }));
+    }
+
+    #[test]
+    fn test_sync_after_begin_replied() {
+        check_sync_after_begin(0, 1);
+    }
+
+    #[test]
+    fn test_sync_after_begin_wakes_up_stalled_peer() {
+        check_sync_after_begin(0, 2);
+    }
+
+    #[test]
+    fn test_sync_after_begin_keeps_waking_up_stalled_peer() {
+        check_sync_after_begin(0, 4);
+    }
+
+    #[test]
+    fn test_sync_after_begin_does_not_take_signal_as_reply() {
+        check_sync_after_begin(3, 2);
     }
 
     #[test]
