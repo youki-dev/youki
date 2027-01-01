@@ -174,6 +174,8 @@ pub enum ErrInvalidSpec {
         "process.user.{0} {1} is invalid: 4294967295 ((uid_t)-1) can never name a user or group"
     )]
     InvalidUserId(&'static str, u32),
+    #[error("annotation keys must not be empty")]
+    EmptyAnnotationKey,
 }
 
 #[derive(Debug, thiserror::Error)]
