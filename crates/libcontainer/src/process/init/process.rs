@@ -62,22 +62,6 @@ pub fn container_init_process(
 
     memory_policy::setup_memory_policy(ctx.linux.memory_policy(), ctx.syscall.as_ref())?;
 
-    // No console (no socket, no terminal): pass the provided stdio through now
-    if args.console_socket.is_none() && !terminal {
-        if let Some(stdin) = args.stdin {
-            let stdin = unsafe { OwnedFd::from_raw_fd(stdin) };
-            dup2_stdin(&stdin).map_err(InitProcessError::NixOther)?;
-        }
-        if let Some(stdout) = args.stdout {
-            let stdout = unsafe { OwnedFd::from_raw_fd(stdout) };
-            dup2_stdout(&stdout).map_err(InitProcessError::NixOther)?;
-        }
-        if let Some(stderr) = args.stderr {
-            let stderr = unsafe { OwnedFd::from_raw_fd(stderr) };
-            dup2_stderr(&stderr).map_err(InitProcessError::NixOther)?;
-        }
-    }
-
     apply_rest_namespaces(&ctx.ns, ctx.spec, ctx.syscall.as_ref())?;
 
     if let Some(true) = ctx.process.no_new_privileges() {
@@ -127,6 +111,10 @@ pub fn container_init_process(
             })?;
         }
 
+        // The hooks above keep the caller's stderr. The caller may not read the
+        // container's stdio until init is ready, so a hook could block on it.
+        connect_stdio(args, terminal)?;
+
         // Entering into the rootfs jail. If mount namespace is specified, then
         // we use pivot_root, but if we are on the host mount namespace, we will
         // use simple chroot. Scary things will happen if you try to pivot_root
@@ -154,6 +142,8 @@ pub fn container_init_process(
         }
 
         create_cwd(ctx.process.cwd())?;
+    } else {
+        connect_stdio(args, terminal)?;
     }
 
     // Setup console AFTER reopen_dev_null (for init) or at start (for exec).
@@ -538,6 +528,26 @@ pub fn container_init_process(
     // example, the default executor is expected to call `exec` and replace the
     // current process.
     unreachable!("the executor should not return if it is successful.");
+}
+
+/// Passes the provided stdio through when there is no console (no socket, no terminal).
+fn connect_stdio(args: &ContainerArgs, terminal: bool) -> Result<()> {
+    if args.console_socket.is_some() || terminal {
+        return Ok(());
+    }
+    if let Some(stdin) = args.stdin {
+        let stdin = unsafe { OwnedFd::from_raw_fd(stdin) };
+        dup2_stdin(&stdin).map_err(InitProcessError::NixOther)?;
+    }
+    if let Some(stdout) = args.stdout {
+        let stdout = unsafe { OwnedFd::from_raw_fd(stdout) };
+        dup2_stdout(&stdout).map_err(InitProcessError::NixOther)?;
+    }
+    if let Some(stderr) = args.stderr {
+        let stderr = unsafe { OwnedFd::from_raw_fd(stderr) };
+        dup2_stderr(&stderr).map_err(InitProcessError::NixOther)?;
+    }
+    Ok(())
 }
 
 fn sysctl(kernel_params: &HashMap<String, String>) -> Result<()> {

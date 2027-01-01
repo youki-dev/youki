@@ -242,6 +242,14 @@ pub fn get_terminal_test() -> TestGroup {
     let mut tg = TestGroup::new("terminal");
     tg.add(vec![
         Box::new(Test::new(
+            "terminal_false_stdio_pipes",
+            Box::new(run_tests::terminal_false_stdio_pipes_test),
+        )),
+        Box::new(Test::new(
+            "terminal_false_hook_large_stderr",
+            Box::new(run_tests::terminal_false_hook_large_stderr_test),
+        )),
+        Box::new(Test::new(
             "terminal_no_console_socket",
             Box::new(run_tests::terminal_no_console_socket_test),
         )),
@@ -272,6 +280,10 @@ pub fn get_terminal_test() -> TestGroup {
         Box::new(Test::new(
             "terminal_large_output",
             Box::new(run_tests::terminal_large_output_test),
+        )),
+        Box::new(Test::new(
+            "terminal_exec_false_stdio_pipes",
+            Box::new(exec_tests::terminal_exec_false_stdio_pipes_test),
         )),
         Box::new(Test::new(
             "terminal_exec_no_console_socket",

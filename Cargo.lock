@@ -7379,6 +7379,7 @@ dependencies = [
  "liboci-cli",
  "nix",
  "oci-spec",
+ "pathrs",
  "pentacle",
  "pkg-config",
  "procfs",

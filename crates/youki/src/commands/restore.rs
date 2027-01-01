@@ -76,7 +76,7 @@ pub fn restore(args: Restore, root_path: PathBuf, systemd_cgroup: bool) -> Resul
     }
 
     // Forward signals to the container init and wait for it to exit.
-    let foreground_result = foreground::handle_foreground(init_pid, None);
+    let foreground_result = foreground::handle_foreground(init_pid, None, None);
 
     // A cleanup failure must not replace the workload's exit status. The init may
     // already be reaped here, so its PID must not be signaled directly anymore.
