@@ -3,6 +3,7 @@ mod common;
 mod cpu;
 mod cpuset;
 mod device;
+mod devices;
 mod pids_limit;
 
 use std::fs;
@@ -193,6 +194,18 @@ pub fn get_update_test() -> TestGroup {
         Box::new(cpuset::update_cpuset_parameters_via_cli_flags_test),
     );
 
+    let update_keeps_device_rules_test = ConditionalTest::new(
+        "update_keeps_device_rules_test",
+        Box::new(devices::can_run),
+        Box::new(devices::update_keeps_device_rules_test),
+    );
+
+    let update_keeps_device_rules_systemd_test = ConditionalTest::new(
+        "update_keeps_device_rules_systemd_test",
+        Box::new(devices::can_run_systemd),
+        Box::new(devices::update_keeps_device_rules_systemd_test),
+    );
+
     let update_devices_minimal_transition_rules_test = ConditionalTest::new(
         "update_devices_minimal_transition_rules_test",
         Box::new(can_run),
@@ -217,6 +230,8 @@ pub fn get_update_test() -> TestGroup {
         Box::new(update_cpuset_parameters_via_v2_unified_map_test),
         Box::new(update_cpuset_cpus_range_via_v2_unified_map_test),
         Box::new(update_cpuset_parameters_via_cli_flags_test),
+        Box::new(update_keeps_device_rules_test),
+        Box::new(update_keeps_device_rules_systemd_test),
         Box::new(update_devices_minimal_transition_rules_test),
     ]);
     test_group
