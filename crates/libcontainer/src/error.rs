@@ -170,6 +170,10 @@ pub enum ErrInvalidSpec {
     NoUserNamespace,
     #[error("seccomp: {0} is only supported for the SCMP_ACT_ERRNO and SCMP_ACT_TRACE actions")]
     SeccompErrnoRet(String),
+    #[error("seccomp: listenerMetadata must not be set if listenerPath is not set")]
+    SeccompListenerMetadataWithoutPath,
+    #[error("seccomp: names of a syscalls entry must contain at least one entry")]
+    SeccompEmptySyscallNames,
     #[error(
         "process.user.{0} {1} is invalid: 4294967295 ((uid_t)-1) can never name a user or group"
     )]
