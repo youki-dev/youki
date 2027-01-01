@@ -1,6 +1,7 @@
 mod controller;
 pub mod controller_type;
 mod cpu;
+pub(crate) use cpu::convert_shares_to_cgroup2;
 mod cpuset;
 #[cfg(feature = "cgroupsv2_devices")]
 pub mod devices;
