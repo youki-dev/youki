@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use nix::sys::stat::{Mode, fstat};
 use nix::sys::statfs::{Statfs, fstatfs};
-use nix::unistd::{Uid, User};
+use nix::unistd::{Pid, Uid, User};
 use pathrs::flags::OpenFlags;
 use pathrs::procfs::{ProcfsBase, ProcfsHandle};
 use procfs::{FromRead, ProcessCGroups};
@@ -224,6 +224,14 @@ fn resolve_cgroup_path(
         // path so the v1 manager can resolve the container ID separately under each
         // mounted controller hierarchy.
         None => PathBuf::from(container_id),
+    }
+}
+
+pub(crate) fn write_pid_file(path: Option<&Path>, pid: Pid) {
+    if let Some(path) = path
+        && let Err(err) = fs::write(path, pid.to_string())
+    {
+        tracing::warn!("failed to write pid to file: {err}");
     }
 }
 

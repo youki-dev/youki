@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use caps::Capability;
 use nix::fcntl::OFlag;
-use nix::unistd::{Pid, pipe2, read};
+use nix::unistd::{Pid, pipe2};
 use oci_spec::runtime::{
     Capabilities as SpecCapabilities, Capability as SpecCapability, LinuxBuilder,
     LinuxCapabilities, LinuxCapabilitiesBuilder, LinuxNamespace, LinuxNamespaceBuilder,
@@ -279,7 +279,8 @@ impl TenantContainerBuilder {
             },
             syscall: self.base.syscall,
             container_id: self.base.container_id,
-            pid_file: self.base.pid_file,
+            // Unlike create, exec must not publish the pid until the command starts.
+            pid_file: None,
             console_socket: csocketfd,
             use_systemd,
             spec: Rc::new(spec),
@@ -324,33 +325,17 @@ impl TenantContainerBuilder {
         let mut notify_socket = NotifySocket::new(notify_path);
         notify_socket.notify_container_start()?;
 
-        // Explicitly close the write end of the pipe here to notify the
-        // `read_end` that the init process is able to move forward. Closing one
-        // end of the pipe will immediately signal the other end of the pipe,
-        // which we use in the init thread as a form of barrier.  `drop` is used
-        // here because `OwnedFd` supports it, so we don't have to use `close`
-        // here with `RawFd`.
+        // The child's writer closes on exec (O_CLOEXEC) or when an in-process
+        // executor signals startup. On failure it writes the error first.
         drop(write_end);
-
-        let mut err_str_buf = Vec::new();
-
-        loop {
-            let mut buf = [0; 3];
-            match read(&read_end, &mut buf).map_err(LibcontainerError::OtherSyscall)? {
-                0 => {
-                    if err_str_buf.is_empty() {
-                        return Ok((pid, foreground_pty_fd));
-                    } else {
-                        return Err(LibcontainerError::Other(
-                            String::from_utf8_lossy(&err_str_buf).to_string(),
-                        ));
-                    }
-                }
-                _ => {
-                    err_str_buf.extend(buf);
-                }
-            }
+        let error =
+            io::read_to_string(fs::File::from(read_end)).map_err(LibcontainerError::OtherIO)?;
+        if !error.is_empty() {
+            return Err(LibcontainerError::Other(error));
         }
+
+        utils::write_pid_file(self.base.pid_file.as_deref(), pid);
+        Ok((pid, foreground_pty_fd))
     }
 
     fn lookup_container_dir(&self) -> Result<PathBuf, LibcontainerError> {
