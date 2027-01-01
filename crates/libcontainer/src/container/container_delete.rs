@@ -48,7 +48,7 @@ impl Container {
                 // `runc` and `crun` allows deleting `created`. Therefore we
                 // decided to follow `runc` and `crun`.
                 self.do_kill(signal::Signal::SIGKILL, true)?;
-                self.set_status(ContainerStatus::Stopped).save()?;
+                self.save_stopped();
             }
             ContainerStatus::Creating | ContainerStatus::Running | ContainerStatus::Paused => {
                 // Containers can't be deleted while in these status, unless
@@ -56,7 +56,7 @@ impl Container {
                 // processes associated with containers.
                 if force {
                     self.do_kill(signal::Signal::SIGKILL, true)?;
-                    self.set_status(ContainerStatus::Stopped).save()?;
+                    self.save_stopped();
                 } else {
                     tracing::error!(
                         id = ?self.id(),
@@ -163,5 +163,15 @@ impl Container {
         }
 
         Ok(())
+    }
+
+    /// Marks the container as stopped once its processes have been killed,
+    /// and tries to save that. The state is going to be removed along with
+    /// the container in a moment, so failing to save it (the state directory
+    /// may be full, for instance) is no reason to refuse the deletion.
+    fn save_stopped(&mut self) {
+        if let Err(err) = self.set_status(ContainerStatus::Stopped).save() {
+            tracing::warn!(?err, id = ?self.id(), "failed to save container status");
+        }
     }
 }
