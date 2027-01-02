@@ -7,7 +7,7 @@ use nix::mount::MsFlags;
 use oci_spec::runtime::{Linux, LinuxNamespaceType, Spec};
 
 use super::device::Device;
-use super::mount::{Mount, MountOptions};
+use super::mount::{Mount, MountChannels, MountOptions};
 use super::symlink::Symlink;
 use super::utils::{default_devices, is_bind};
 use super::{Result, RootfsError};
@@ -79,6 +79,7 @@ impl RootFS {
         spec: &Spec,
         rootfs: &Path,
         cgroup_ns: bool,
+        mut mount_channels: Option<&mut MountChannels<'_>>,
     ) -> Result<PendingReadonly> {
         let has_mount_ns = linux.namespaces().as_ref().is_some_and(|namespaces| {
             namespaces
@@ -146,7 +147,11 @@ impl RootFS {
         let mut pending_readonly = Vec::new();
         if let Some(mounts) = spec.mounts() {
             for mount in mounts {
-                pending_readonly.extend(mounter.setup_mount(mount, &global_options)?);
+                pending_readonly.extend(mounter.setup_mount(
+                    mount,
+                    &global_options,
+                    mount_channels.as_deref_mut(),
+                )?);
             }
         }
         Ok(PendingReadonly(pending_readonly))
@@ -158,11 +163,13 @@ impl RootFS {
         rootfs: &Path,
         bind_devices: bool,
         cgroup_ns: bool,
+        mount_channels: Option<&mut MountChannels<'_>>,
     ) -> Result<PendingReadonly> {
         tracing::debug!(?rootfs, "prepare rootfs");
         let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
 
-        let pending_readonly = self.mount_to_rootfs(linux, spec, rootfs, cgroup_ns)?;
+        let pending_readonly =
+            self.mount_to_rootfs(linux, spec, rootfs, cgroup_ns, mount_channels)?;
 
         // A bind-mounted /dev already supplies the devices. Leave the source untouched.
         if spec.mounts().as_ref().is_some_and(|mounts| {
@@ -274,7 +281,7 @@ mod tests {
             std::fs::write(&ptmx, b"existing")?;
 
             let _pending_readonly =
-                RootFS::new().prepare_rootfs(&spec, root.path(), false, false)?;
+                RootFS::new().prepare_rootfs(&spec, root.path(), false, false, None)?;
             assert_eq!(ptmx.is_file(), preserve, "{typ} on {dest}");
         }
         Ok(())
@@ -309,7 +316,8 @@ mod tests {
             let spec = SpecBuilder::default().mounts(vec![]).build()?;
 
             let rootfs = RootFS::new_with_syscall(Box::<TestHelperSyscall>::default());
-            let _pending_readonly = rootfs.mount_to_rootfs(&linux, &spec, root.path(), false)?;
+            let _pending_readonly =
+                rootfs.mount_to_rootfs(&linux, &spec, root.path(), false, None)?;
 
             let helper = rootfs
                 .syscall

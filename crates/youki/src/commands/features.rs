@@ -41,6 +41,12 @@ fn known_hooks() -> Vec<String> {
     .collect()
 }
 
+fn supported_mount_options() -> Vec<String> {
+    let mut options = MountOption::known_options();
+    options.extend(["idmap", "ridmap"].map(str::to_string));
+    options
+}
+
 /// lists all existing containers
 pub fn features(_: Features) -> Result<()> {
     // Query supported namespaces
@@ -79,8 +85,7 @@ pub fn features(_: Features) -> Result<()> {
         .apparmor(ApparmorBuilder::default().enabled(true).build().unwrap())
         .mount_extensions(
             MountExtensionsBuilder::default()
-                // idmapped mounts is not supported in youki
-                .idmap(IDMapBuilder::default().enabled(false).build().unwrap())
+                .idmap(IDMapBuilder::default().enabled(true).build().unwrap())
                 .build()
                 .unwrap(),
         )
@@ -94,7 +99,7 @@ pub fn features(_: Features) -> Result<()> {
         .oci_version_max(VERSION)
         .oci_version_min(String::from("1.0.0"))
         .hooks(known_hooks())
-        .mount_options(MountOption::known_options())
+        .mount_options(supported_mount_options())
         .linux(linux)
         .build()
         .unwrap();
@@ -109,6 +114,14 @@ pub fn features(_: Features) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_mount_options_include_idmap_options() {
+        let options = supported_mount_options();
+
+        assert!(options.iter().any(|option| option == "idmap"));
+        assert!(options.iter().any(|option| option == "ridmap"));
+    }
 
     #[test]
     fn test_features() {

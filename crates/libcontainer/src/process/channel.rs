@@ -5,7 +5,7 @@ use nix::unistd::Pid;
 
 use crate::channel::{Receiver, Sender, channel};
 use crate::network::cidr::CidrAddress;
-use crate::process::message::{Message, MountMsg};
+use crate::process::message::Message;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChannelError {
@@ -89,8 +89,8 @@ impl MainSender {
         Ok(())
     }
 
-    pub fn request_mount_fd(&mut self, msg: MountMsg) -> Result<(), ChannelError> {
-        self.sender.send(Message::AskMountFd(msg))?;
+    pub fn request_mount_fd(&mut self) -> Result<(), ChannelError> {
+        self.sender.send(Message::AskMountFd)?;
 
         Ok(())
     }
@@ -187,7 +187,7 @@ impl MainReceiver {
         }
     }
 
-    pub fn wait_for_mount_fd_request(&mut self) -> Result<MountMsg, ChannelError> {
+    pub fn wait_for_mount_fd_request(&mut self) -> Result<(), ChannelError> {
         let msg = self
             .receiver
             .recv()
@@ -197,7 +197,7 @@ impl MainReceiver {
             })?;
 
         match Self::check_for_process_error(msg)? {
-            Message::AskMountFd(req) => Ok(req),
+            Message::AskMountFd => Ok(()),
             msg => Err(ChannelError::unexpected("AskMountFd", msg)),
         }
     }
@@ -520,7 +520,6 @@ impl InitReceiver {
 mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
-    use std::path::PathBuf;
 
     use anyhow::{Context, Result};
     use nix::sys::wait;
@@ -699,22 +698,8 @@ mod tests {
     #[serial]
     fn test_channel_mount_fd_request() -> Result<()> {
         let (sender, receiver) = &mut main_channel()?;
-        let request = MountMsg {
-            source: PathBuf::from("/proc/self/ns/user"),
-            idmap: Some(crate::process::message::MountIdMap {
-                userns_source: crate::process::message::MountIdMapUsernsSource::Mappings {
-                    uid_mappings: vec![],
-                    gid_mappings: vec![],
-                },
-                apply_idmap_recursively: true,
-            }),
-            clone_mount_tree_recursively: true,
-        };
-
-        sender.request_mount_fd(request.clone())?;
-        let received = receiver.wait_for_mount_fd_request()?;
-
-        assert_eq!(received, request);
+        sender.request_mount_fd()?;
+        receiver.wait_for_mount_fd_request()?;
 
         sender.close()?;
         receiver.close()?;
