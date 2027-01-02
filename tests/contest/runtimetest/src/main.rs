@@ -33,6 +33,7 @@ fn main() {
         "hello_world" => tests::hello_world(&spec),
         // #endregion example_runtimetest_main
         "readonly_paths" => tests::validate_readonly_paths(&spec),
+        "readonly_paths_mounts" => tests::validate_readonly_paths_mounts(&spec),
         "masked_paths" => tests::validate_masked_paths(&spec),
         "masked_paths_symlink" => tests::validate_masked_paths_symlink(&spec),
         "set_host_name" => tests::validate_hostname(&spec),

@@ -6,7 +6,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
 
-use nix::fcntl::{OFlag, open};
+use nix::fcntl::{AT_FDCWD, OFlag, open};
 use nix::mount::{MntFlags, MsFlags};
 use nix::sched::CloneFlags;
 use nix::sys::stat::{Mode, fstat};
@@ -565,49 +565,102 @@ fn sysctl(kernel_params: &HashMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-// make a read only path
-// The first time we bind mount, other flags are ignored,
-// so we need to mount it once and then remount it with the necessary flags specified.
-// https://man7.org/linux/man-pages/man2/mount.2.html
+// Makes a path read-only by bind mounting it over itself.
 fn readonly_path(path: &Path, syscall: &dyn Syscall) -> Result<()> {
-    if let Err(err) = syscall.mount(
-        Some(path),
-        path,
-        None,
-        MsFlags::MS_BIND | MsFlags::MS_REC,
-        None,
-    ) {
-        if let SyscallError::Nix(errno) = err {
-            // ignore error if path is not exist.
-            if matches!(errno, nix::errno::Errno::ENOENT) {
-                return Ok(());
-            }
+    // Open the path once, following symlinks as mount(2) does, so that the mount that
+    // is made read-only is the one that covers what was opened.
+    let target = match open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()) {
+        Ok(fd) => fd,
+        // ignore error if path is not exist.
+        Err(nix::errno::Errno::ENOENT) => return Ok(()),
+        Err(err) => {
+            tracing::error!(?path, ?err, "failed to open readonly path");
+            return Err(InitProcessError::MountPathReadonly(SyscallError::Nix(err)));
         }
+    };
 
+    let is_root = is_root_dir(&target).map_err(|err| {
+        tracing::error!(?path, ?err, "failed to stat readonly path");
+        InitProcessError::MountPathReadonly(SyscallError::Nix(err))
+    })?;
+    let result = if is_root {
+        // A mount on top of the root is not seen by a process that is already in the
+        // root, so the mount of the root itself has to be made read-only.
+        set_mount_readonly(target.as_fd(), syscall)
+    } else {
+        bind_mount_readonly(&target, syscall)
+    };
+    result.map_err(|err| {
         tracing::error!(?path, ?err, "failed to mount path as readonly");
-        return Err(InitProcessError::MountPathReadonly(err));
-    }
-
-    syscall
-        .mount(
-            Some(path),
-            path,
-            None,
-            MsFlags::MS_NOSUID
-                | MsFlags::MS_NODEV
-                | MsFlags::MS_NOEXEC
-                | MsFlags::MS_BIND
-                | MsFlags::MS_REMOUNT
-                | MsFlags::MS_RDONLY,
-            None,
-        )
-        .map_err(|err| {
-            tracing::error!(?path, ?err, "failed to remount path as readonly");
-            InitProcessError::MountPathReadonly(err)
-        })?;
+        InitProcessError::MountPathReadonly(err)
+    })?;
 
     tracing::debug!("readonly path {:?} mounted", path);
     Ok(())
+}
+
+// Whether the fd refers to the root directory of this process, on the mount of the root.
+// The mount ID is compared too, because the root directory can also be visible through
+// another mount, where it is not the root of that mount.
+fn is_root_dir(fd: &OwnedFd) -> nix::Result<bool> {
+    const MASK: libc::c_uint = libc::STATX_INO | libc::STATX_MNT_ID;
+    let fd = linux::statx(fd.as_fd(), c"", libc::AT_EMPTY_PATH, MASK)?;
+    let root = linux::statx(AT_FDCWD, c"/", 0, MASK)?;
+    let id = |st: &libc::statx| {
+        (
+            st.stx_mnt_id,
+            st.stx_dev_major,
+            st.stx_dev_minor,
+            st.stx_ino,
+        )
+    };
+    Ok(id(&fd) == id(&root))
+}
+
+// Makes the mount that the fd refers to read-only, but not the mounts below it.
+fn set_mount_readonly(
+    mount: BorrowedFd<'_>,
+    syscall: &dyn Syscall,
+) -> std::result::Result<(), SyscallError> {
+    syscall.mount_setattr(
+        mount,
+        Path::new(""),
+        linux::AT_EMPTY_PATH,
+        &linux::MountAttr {
+            attr_set: linux::MOUNT_ATTR_RDONLY
+                | linux::MOUNT_ATTR_NOSUID
+                | linux::MOUNT_ATTR_NODEV
+                | linux::MOUNT_ATTR_NOEXEC,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        },
+        mem::size_of::<linux::MountAttr>(),
+    )
+}
+
+// Bind mounts what target refers to over itself, read-only.
+fn bind_mount_readonly(
+    target: &OwnedFd,
+    syscall: &dyn Syscall,
+) -> std::result::Result<(), SyscallError> {
+    // The mounts below the path are cloned too, but only the top one is made read-only.
+    let mount_fd = syscall.open_tree(
+        target.as_raw_fd(),
+        None,
+        (libc::OPEN_TREE_CLOEXEC as libc::c_uint)
+            | (libc::OPEN_TREE_CLONE as libc::c_uint)
+            | linux::AT_EMPTY_PATH
+            | linux::AT_RECURSIVE,
+    )?;
+    set_mount_readonly(mount_fd.as_fd(), syscall)?;
+    syscall.move_mount(
+        mount_fd.as_fd(),
+        None,
+        target.as_fd(),
+        None,
+        linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+    )
 }
 
 // For files, bind mounts /dev/null over the top of the specified path.
@@ -1240,7 +1293,7 @@ mod tests {
 
     use super::*;
     use crate::syscall::syscall::create_syscall;
-    use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
+    use crate::syscall::test::{ArgName, IoPriorityArgs, TestHelperSyscall};
 
     #[test]
     fn test_create_cwd_without_access() -> Result<()> {
@@ -1322,39 +1375,146 @@ mod tests {
     }
 
     #[test]
-    fn test_readonly_path() -> Result<()> {
-        let syscall = create_syscall();
-        readonly_path(Path::new("/proc/sys"), syscall.as_ref())?;
+    fn test_readonly_path_mounts_via_fd() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let dir = root.join("dir");
+        fs::create_dir(&dir)?;
+        let file = root.join("file");
+        fs::write(&file, "")?;
+        let link = root.join("link");
+        std::os::unix::fs::symlink("dir", &link)?;
 
-        let want = vec![
-            MountArgs {
-                source: Some(PathBuf::from("/proc/sys")),
-                target: PathBuf::from("/proc/sys"),
-                fstype: None,
-                flags: MsFlags::MS_BIND | MsFlags::MS_REC,
-                data: None,
-            },
-            MountArgs {
-                source: Some(PathBuf::from("/proc/sys")),
-                target: PathBuf::from("/proc/sys"),
-                fstype: None,
-                flags: MsFlags::MS_NOSUID
-                    | MsFlags::MS_NODEV
-                    | MsFlags::MS_NOEXEC
-                    | MsFlags::MS_BIND
-                    | MsFlags::MS_REMOUNT
-                    | MsFlags::MS_RDONLY,
-                data: None,
-            },
-        ];
-        let got = syscall
+        for (path, target) in [(&dir, &dir), (&file, &file), (&link, &dir)] {
+            let syscall = create_syscall();
+            readonly_path(path, syscall.as_ref())?;
+            let mocks = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap();
+
+            let got = mocks.get_open_tree_args();
+            assert_eq!(1, got.len());
+            assert_eq!(None, got[0].path);
+            assert_eq!(Some(target), got[0].dirfd_path.as_ref());
+            assert_eq!(
+                libc::OPEN_TREE_CLOEXEC
+                    | libc::OPEN_TREE_CLONE
+                    | linux::AT_EMPTY_PATH
+                    | linux::AT_RECURSIVE,
+                got[0].flags
+            );
+            let opened = got[0].dirfd;
+
+            // Only the top mount is changed: no AT_RECURSIVE here.
+            let got = mocks.get_mount_setattr_args();
+            assert_eq!(1, got.len());
+            assert_eq!(PathBuf::new(), got[0].pathname);
+            assert_eq!(linux::AT_EMPTY_PATH, got[0].flags);
+            assert_eq!(
+                linux::MOUNT_ATTR_RDONLY
+                    | linux::MOUNT_ATTR_NOSUID
+                    | linux::MOUNT_ATTR_NODEV
+                    | linux::MOUNT_ATTR_NOEXEC,
+                got[0].attr_set
+            );
+            assert_eq!(0, got[0].attr_clr);
+            assert_eq!(0, got[0].propagation);
+            let cloned = got[0].dirfd;
+
+            // The clone is moved onto the fd it was cloned from.
+            let got = mocks.get_move_mount_args();
+            assert_eq!(1, got.len());
+            assert_eq!(cloned, got[0].from_dirfd);
+            assert_eq!(None, got[0].from_path);
+            assert_eq!(opened, got[0].to_dirfd);
+            assert_eq!(None, got[0].to_path);
+            assert_eq!(
+                linux::MOVE_MOUNT_F_EMPTY_PATH | linux::MOVE_MOUNT_T_EMPTY_PATH,
+                got[0].flags
+            );
+
+            // mount(2) would look the path up again.
+            assert_eq!(0, mocks.get_mount_args().len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_readonly_path_root() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink("/", &link)?;
+
+        // Nothing is mounted on top of the root: its own mount is changed.
+        for path in [Path::new("/"), &link] {
+            let syscall = create_syscall();
+            readonly_path(path, syscall.as_ref())?;
+            let mocks = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap();
+            let got = mocks.get_mount_setattr_args();
+            assert_eq!(1, got.len());
+            assert_eq!(linux::AT_EMPTY_PATH, got[0].flags);
+            assert_ne!(0, got[0].attr_set & linux::MOUNT_ATTR_RDONLY);
+            assert_eq!(0, mocks.get_open_tree_args().len());
+            assert_eq!(0, mocks.get_move_mount_args().len());
+            assert_eq!(0, mocks.get_mount_args().len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_readonly_path_open_error() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("file");
+        fs::write(&file, "")?;
+
+        // A path that does not exist is skipped, any other error is reported.
+        let syscall = create_syscall();
+        readonly_path(&tmp.path().join("missing"), syscall.as_ref())?;
+        let err = readonly_path(&file.join("child"), syscall.as_ref()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                InitProcessError::MountPathReadonly(SyscallError::Nix(nix::errno::Errno::ENOTDIR))
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let mocks = syscall
             .as_any()
             .downcast_ref::<TestHelperSyscall>()
-            .unwrap()
-            .get_mount_args();
+            .unwrap();
+        assert_eq!(0, mocks.get_open_tree_args().len());
+        assert_eq!(0, mocks.get_move_mount_args().len());
+        Ok(())
+    }
 
-        assert_eq!(want, *got);
-        assert_eq!(got.len(), 2);
+    #[test]
+    fn test_readonly_path_mount_error() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+
+        for name in [ArgName::OpenTree, ArgName::MountSetattr, ArgName::MoveMount] {
+            let syscall = create_syscall();
+            let mocks = syscall
+                .as_any()
+                .downcast_ref::<TestHelperSyscall>()
+                .unwrap();
+            mocks.set_ret_err(name, || Err(SyscallError::Nix(nix::errno::Errno::EPERM)));
+
+            let err = readonly_path(tmp.path(), syscall.as_ref()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    InitProcessError::MountPathReadonly(SyscallError::Nix(
+                        nix::errno::Errno::EPERM
+                    ))
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
         Ok(())
     }
 

@@ -93,6 +93,36 @@ pub fn validate_readonly_paths(spec: &Spec) {
     }
 }
 
+/// Checks that every readonly path is read-only, and that the tmpfs mounts below it are not.
+pub fn validate_readonly_paths_mounts(spec: &Spec) {
+    let linux = spec.linux().as_ref().unwrap();
+    let ro_paths = linux.readonly_paths().as_deref().unwrap_or_default();
+    if ro_paths.is_empty() {
+        eprintln!("in readonly paths mounts, expected some readonly paths to be set");
+    }
+
+    for path in ro_paths {
+        // Unlike validate_readonly_paths, a missing path is an error.
+        match test_dir_write_access(path) {
+            Err(e) if e.raw_os_error() == Some(Errno::EROFS as i32) => { /* This is expected */ }
+            res => eprintln!("in readonly paths mounts, expected EROFS for {path}, got {res:?}"),
+        }
+    }
+
+    for mount in spec.mounts().iter().flatten() {
+        let dest = mount.destination();
+        let below = ro_paths
+            .iter()
+            .any(|path| dest != Path::new(path) && dest.starts_with(path));
+        if mount.typ().as_deref() != Some("tmpfs") || !below {
+            continue;
+        }
+        if let Err(e) = test_dir_write_access(dest.to_str().unwrap()) {
+            eprintln!("in readonly paths mounts, expected {dest:?} to be writable: {e:?}");
+        }
+    }
+}
+
 pub fn validate_hostname(spec: &Spec) {
     if let Some(expected_hostname) = spec.hostname() {
         if expected_hostname.is_empty() {
