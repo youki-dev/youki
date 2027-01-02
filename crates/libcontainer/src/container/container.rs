@@ -82,6 +82,10 @@ impl Container {
         self.state.status.can_resume()
     }
 
+    pub fn can_update(&self) -> bool {
+        self.state.status.can_update()
+    }
+
     pub fn bundle(&self) -> &PathBuf {
         &self.state.bundle
     }
@@ -252,6 +256,18 @@ pub struct CheckpointOptions {
 pub struct PageServer {
     pub address: String,
     pub port: u16,
+}
+
+/// Restore parameter structure
+pub struct RestoreOptions {
+    pub console_socket: Option<PathBuf>,
+    pub ext_unix_sk: bool,
+    pub file_locks: bool,
+    pub image_path: PathBuf,
+    pub manage_cgroups_mode: rust_criu::CgMode,
+    pub shell_job: bool,
+    pub tcp_established: bool,
+    pub work_path: Option<PathBuf>,
 }
 
 #[cfg(test)]

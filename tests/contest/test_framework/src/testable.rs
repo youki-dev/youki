@@ -40,6 +40,10 @@ pub trait Testable {
 pub trait TestableGroup {
     fn get_name(&self) -> &'static str;
     fn parallel(&self) -> bool;
+    /// Whether the group can run when contest runs as a non-root user
+    fn rootless(&self) -> bool {
+        false
+    }
     fn run_all(&self) -> Vec<(&'static str, TestResult)>;
     fn run_selected(&self, selected: &[&str]) -> Vec<(&'static str, TestResult)>;
 }

@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::Duration;
 
-use libcgroups::common::CgroupManager;
+use libcgroups::common::{AnyCgroupManager, CgroupManager};
 
 use super::{Container, ContainerStatus};
 use crate::error::LibcontainerError;
@@ -12,6 +12,7 @@ impl Container {
     /// # Example
     ///
     /// ```no_run
+    /// use std::time::Duration;
     /// use libcontainer::container::builder::ContainerBuilder;
     /// use libcontainer::syscall::syscall::SyscallType;
     ///
@@ -23,11 +24,18 @@ impl Container {
     /// .as_init("/var/run/docker/bundle")
     /// .build()?;
     ///
-    /// container.events(5000, false)?;
+    /// container.events(Duration::from_secs(5), false)?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn events(&mut self, interval: u32, stats: bool) -> Result<(), LibcontainerError> {
+    pub fn events(&mut self, interval: Duration, once: bool) -> Result<(), LibcontainerError> {
+        if interval.is_zero() {
+            tracing::error!(id = ?self.id(), "duration interval must be greater than 0");
+            return Err(LibcontainerError::InvalidInput(
+                "duration interval must be greater than 0".into(),
+            ));
+        }
+
         self.refresh_status()?;
         if !self.state.status.eq(&ContainerStatus::Running) {
             tracing::error!(id = ?self.id(), status = ?self.state.status, "container is not running");
@@ -40,26 +48,24 @@ impl Container {
                 systemd_cgroup: self.systemd(),
                 container_name: self.id().to_string(),
             })?;
-        match stats {
-            true => {
-                let stats = cgroup_manager.stats()?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&stats)
-                        .map_err(LibcontainerError::OtherSerialization)?
-                );
+        if once {
+            print_stats(&cgroup_manager)?;
+        } else {
+            loop {
+                print_stats(&cgroup_manager)?;
+                thread::sleep(interval);
             }
-            false => loop {
-                let stats = cgroup_manager.stats()?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&stats)
-                        .map_err(LibcontainerError::OtherSerialization)?
-                );
-                thread::sleep(Duration::from_secs(interval as u64));
-            },
         }
 
         Ok(())
     }
+}
+
+fn print_stats(cgroup_manager: &AnyCgroupManager) -> Result<(), LibcontainerError> {
+    let stats = cgroup_manager.stats()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&stats).map_err(LibcontainerError::OtherSerialization)?
+    );
+    Ok(())
 }

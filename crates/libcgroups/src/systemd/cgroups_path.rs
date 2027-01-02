@@ -76,15 +76,37 @@ impl CgroupsPath {
         split_sub_cgroup(&self.name).1
     }
 
-    /// Returns the unit (scope) name from the path provided by the user
-    /// for example: foo:docker:bar returns in '/docker-bar.scope'
+    /// Returns the unit (scope) name from the path provided by the user.
+    /// e.g. `foo:docker:bar` returns `docker-bar.scope`.
     pub fn unit_name(&self) -> String {
         let (base_name, _) = split_sub_cgroup(&self.name);
-        // By default we create a scope unless specified explicitly.
-        if !base_name.ends_with(".slice") {
-            return format!("{}-{}.scope", self.prefix, base_name);
+        if base_name.ends_with(".slice") {
+            return base_name.to_owned();
         }
-        base_name.to_owned()
+        format!("{}-{base_name}.scope", self.prefix)
+    }
+
+    /// infer_sub_cgroup returns the trailing sub-cgroup after the landlord tail.
+    pub fn infer_sub_cgroup(&self, init_cgroup_pathname: &str) -> Option<String> {
+        if split_sub_cgroup(&self.name).0.is_empty() {
+            return None;
+        }
+
+        let unit = self.unit_name();
+        let parsed_sub_cgroup = self.sub_cgroup().trim_matches('/');
+        let needle = if parsed_sub_cgroup.is_empty() {
+            format!("/{unit}")
+        } else {
+            format!("/{unit}/{parsed_sub_cgroup}")
+        };
+
+        let after = init_cgroup_pathname
+            .match_indices(&needle)
+            .map(|(pos, _)| &init_cgroup_pathname[pos + needle.len()..])
+            .find(|after| after.is_empty() || after.starts_with('/'))?;
+
+        let remainder = after.trim_start_matches('/');
+        (!remainder.is_empty()).then(|| remainder.to_owned())
     }
 }
 
@@ -139,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sub_cgroup() {
+    fn test_sub_cgroup_and_unit_name() {
         let parsed =
             CgroupsPath::try_from(Path::new("system.slice:docker:abc123/sub/init")).unwrap();
         assert_eq!(parsed.sub_cgroup(), "/sub/init");
@@ -149,10 +171,71 @@ mod tests {
         assert_eq!(parsed.sub_cgroup(), "");
         assert_eq!(parsed.unit_name(), "docker-abc123.scope");
 
-        // Trailing slash yields a "/" sub-cgroup, matching the original
-        // `split_sub_cgroup` behavior in `systemd::manager`.
         let parsed = CgroupsPath::try_from(Path::new("system.slice:docker:abc123/")).unwrap();
         assert_eq!(parsed.sub_cgroup(), "/");
         assert_eq!(parsed.unit_name(), "docker-abc123.scope");
+    }
+
+    #[test]
+    fn test_infer_sub_cgroup() {
+        let parsed = CgroupsPath::try_from(Path::new("system.slice:docker:id")).unwrap();
+        assert_eq!(
+            parsed
+                .infer_sub_cgroup("/system.slice/docker-id.scope/init")
+                .as_deref(),
+            Some("init")
+        );
+        assert_eq!(
+            parsed.infer_sub_cgroup("/system.slice/docker-id.scope"),
+            None
+        );
+        assert_eq!(
+            parsed.infer_sub_cgroup("/system.slice/docker-id-extra.scope/init"),
+            None
+        );
+        assert_eq!(
+            parsed.infer_sub_cgroup("/system.slice/docker-id.scope-extra/init"),
+            None
+        );
+        assert_eq!(
+            parsed
+                .infer_sub_cgroup("/system.slice/docker-id.scope/sub/docker-id.scope/nested")
+                .as_deref(),
+            Some("sub/docker-id.scope/nested")
+        );
+
+        let parsed = CgroupsPath::try_from(Path::new("system.slice:docker:id/init")).unwrap();
+        assert_eq!(
+            parsed.infer_sub_cgroup("/system.slice/docker-id.scope/init"),
+            None
+        );
+        assert_eq!(
+            parsed
+                .infer_sub_cgroup("/system.slice/docker-id.scope/init/nested")
+                .as_deref(),
+            Some("nested")
+        );
+
+        let parsed = CgroupsPath::try_from(Path::new("system.slice:docker:/sub")).unwrap();
+        assert_eq!(parsed.infer_sub_cgroup("/docker-.scope/sub/nested"), None);
+
+        let parsed = CgroupsPath::try_from(Path::new("system.slice:foo:my.slice/sub")).unwrap();
+        assert_eq!(
+            parsed.infer_sub_cgroup("/my.slice/sub/nested").as_deref(),
+            Some("nested")
+        );
+
+        let parsed = CgroupsPath::try_from(Path::new("system.slice:docker:id")).unwrap();
+        assert_eq!(parsed.infer_sub_cgroup(""), None);
+        assert_eq!(
+            parsed.infer_sub_cgroup("/system.slice/docker-id.scope/"),
+            None
+        );
+        assert_eq!(
+            parsed
+                .infer_sub_cgroup("/system.slice/docker-id.scope-extra/docker-id.scope/init")
+                .as_deref(),
+            Some("init")
+        );
     }
 }

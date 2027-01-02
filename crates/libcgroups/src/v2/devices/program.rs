@@ -2,6 +2,13 @@ use oci_spec::runtime::*;
 use rbpf::disassembler::disassemble;
 use rbpf::insn_builder::{Arch as RbpfArch, *};
 
+// allow access check: AND, JNE
+const ALLOW_CHECK_INSNS: i16 = 2;
+// deny access check: MOV, AND, JEQ
+const DENY_CHECK_INSNS: i16 = 3;
+// return the verdict: MOV, EXIT
+const RETURN_INSNS: i16 = 2;
+
 pub struct Program {
     prog: BpfCode,
 }
@@ -56,7 +63,7 @@ impl Program {
     u32 minor
     */
     // R2 <- type (lower 16 bit of u32 access_type at R1[0])
-    // R3 <- access (upper 16 bit of u32 access_type at R1[0])
+    // R3 <- access (upper 16 bit of u32 access_type at R1[0]); add_rule clears the decided bits
     // R4 <- major (u32 major at R1[4])
     // R5 <- minor (u32 minor at R1[8])
     fn init(&mut self) {
@@ -114,16 +121,20 @@ impl Program {
 
         // count of instructions of this rule
         let mut instruction_count = 1; // execute dev_type
-        if has_access {
-            instruction_count += 3;
-        }
         if has_major {
             instruction_count += 1;
         }
         if has_minor {
             instruction_count += 1;
         }
-        instruction_count += 2;
+        if has_access {
+            instruction_count += if rule.allow() {
+                ALLOW_CHECK_INSNS
+            } else {
+                DENY_CHECK_INSNS
+            };
+        }
+        instruction_count += RETURN_INSNS;
 
         // if (R2 != dev_type) goto next rule
         let mut next_rule_offset = instruction_count - 1;
@@ -133,29 +144,6 @@ impl Program {
             .set_imm(dev_type as i32)
             .set_off(next_rule_offset)
             .push();
-
-        if has_access {
-            next_rule_offset -= 3;
-            // if (R3 & access != R3 /* use R1 as a temp var */) goto next rule
-            self.prog
-                .mov(Source::Reg, RbpfArch::X32)
-                .set_dst(1)
-                .set_src(3)
-                .push();
-
-            self.prog
-                .bit_and(Source::Imm, RbpfArch::X32)
-                .set_dst(1)
-                .set_imm(access as i32)
-                .push();
-
-            self.prog
-                .jump_conditional(Cond::NotEquals, Source::Reg)
-                .set_dst(1)
-                .set_src(3)
-                .set_off(next_rule_offset)
-                .push();
-        }
 
         if has_major {
             next_rule_offset -= 1;
@@ -177,6 +165,48 @@ impl Program {
                 .set_imm(rule.minor().unwrap() as i32)
                 .set_off(next_rule_offset)
                 .push();
+        }
+
+        if has_access {
+            if rule.allow() {
+                // an allow clears the bits it covers and allows once none are left
+                // R3 &= !access (keep only the bits the rule does not cover)
+                self.prog
+                    .bit_and(Source::Imm, RbpfArch::X32)
+                    .set_dst(3)
+                    .set_imm((!access & 0x7) as i32)
+                    .push();
+
+                // if (R3 != 0) goto next rule
+                self.prog
+                    .jump_conditional(Cond::NotEquals, Source::Imm)
+                    .set_dst(3)
+                    .set_imm(0)
+                    .set_off(RETURN_INSNS)
+                    .push();
+            } else {
+                // a deny refuses if it covers a bit still undecided
+                // R1 = R3 & access (use R1 as a temp var)
+                self.prog
+                    .mov(Source::Reg, RbpfArch::X32)
+                    .set_dst(1)
+                    .set_src(3)
+                    .push();
+
+                self.prog
+                    .bit_and(Source::Imm, RbpfArch::X32)
+                    .set_dst(1)
+                    .set_imm(access as i32)
+                    .push();
+
+                // if (R1 == 0) goto next rule
+                self.prog
+                    .jump_conditional(Cond::Equals, Source::Imm)
+                    .set_dst(1)
+                    .set_imm(0)
+                    .set_off(RETURN_INSNS)
+                    .push();
+            }
         }
 
         // matched, return rule.allow
@@ -421,6 +451,105 @@ mod tests {
     }
 
     #[test]
+    fn test_devices_deny_access_overlap() {
+        // deny rules match any request that overlaps their access, so a write
+        // deny after a broader allow stops a read plus write request
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("rwm")
+                .build()
+                .unwrap(),
+            LinuxDeviceCgroupBuilder::default()
+                .allow(false)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("w")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        for (access, expected) in [("r", 1), ("m", 1), ("w", 0), ("rw", 0)] {
+            let ret = prog
+                .execute(LinuxDeviceType::C, 10, 229, access.to_string())
+                .unwrap();
+            assert_eq!(ret, expected, "request {access}");
+        }
+    }
+
+    #[test]
+    fn test_devices_deny_access_overlap_on_allow_all() {
+        // a type 'a' rule clears earlier rules and switches to allow all, so
+        // it must come before the deny rule
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::A)
+                .build()
+                .unwrap(),
+            LinuxDeviceCgroupBuilder::default()
+                .allow(false)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("w")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        for (access, expected) in [("rw", 0), ("r", 1)] {
+            let ret = prog
+                .execute(LinuxDeviceType::C, 10, 229, access.to_string())
+                .unwrap();
+            assert_eq!(ret, expected, "request {access}");
+        }
+    }
+
+    #[test]
+    fn test_devices_allow_access_subset() {
+        // allow rules only match requests covered entirely by their access
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("r")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::C, 10, 229, "rw".to_string())
+            .unwrap();
+        assert_eq!(ret, 0, "request rw");
+
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::C)
+                .major(10)
+                .minor(229)
+                .access("rw")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::C, 10, 229, "rw".to_string())
+            .unwrap();
+        assert_eq!(ret, 1, "request rw");
+    }
+
+    #[test]
     fn test_devices_allow_and_deny() {
         let rules = vec![
             LinuxDeviceCgroupBuilder::default()
@@ -469,6 +598,306 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_devices_allow_deny_allow_same_access() {
+        // a later allow of the same access overrides an earlier deny of it
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::B)
+                .major(8)
+                .minor(0)
+                .access("rw")
+                .build()
+                .unwrap(),
+            LinuxDeviceCgroupBuilder::default()
+                .allow(false)
+                .typ(LinuxDeviceType::B)
+                .major(8)
+                .minor(0)
+                .access("w")
+                .build()
+                .unwrap(),
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::B)
+                .major(8)
+                .minor(0)
+                .access("w")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        for (access, expected) in [("r", 1), ("w", 1), ("rw", 1), ("m", 0)] {
+            let ret = prog
+                .execute(LinuxDeviceType::B, 8, 0, access.to_string())
+                .unwrap();
+            assert_eq!(ret, expected, "request {access}");
+        }
+        let ret = prog
+            .execute(LinuxDeviceType::B, 8, 1, "rw".to_string())
+            .unwrap();
+        assert_eq!(ret, 0, "request rw on b 8:1");
+    }
+
+    #[test]
+    fn test_devices_split_allow() {
+        // read and write granted by two separate allow rules together allow rw
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::B)
+                .major(8)
+                .minor(0)
+                .access("r")
+                .build()
+                .unwrap(),
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::B)
+                .major(8)
+                .minor(0)
+                .access("w")
+                .build()
+                .unwrap(),
+        ];
+
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        for (access, expected) in [("r", 1), ("w", 1), ("rw", 1), ("m", 0)] {
+            let ret = prog
+                .execute(LinuxDeviceType::B, 8, 0, access.to_string())
+                .unwrap();
+            assert_eq!(ret, expected, "request {access}");
+        }
+        let ret = prog
+            .execute(LinuxDeviceType::B, 8, 1, "rw".to_string())
+            .unwrap();
+        assert_eq!(ret, 0, "request rw on b 8:1");
+    }
+
+    #[test]
+    fn test_devices_empty_access() {
+        // the kernel sends empty access requests, for example access(2) with F_OK
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::B)
+                .major(8)
+                .minor(0)
+                .access("r")
+                .build()
+                .unwrap(),
+        ];
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::B, 8, 0, "".to_string())
+            .unwrap();
+        assert_eq!(ret, 1, "allow r decides an empty request");
+
+        let allow_all = LinuxDeviceCgroupBuilder::default()
+            .allow(true)
+            .typ(LinuxDeviceType::A)
+            .build()
+            .unwrap();
+        let deny_w = LinuxDeviceCgroupBuilder::default()
+            .allow(false)
+            .typ(LinuxDeviceType::B)
+            .major(8)
+            .minor(0)
+            .access("w")
+            .build()
+            .unwrap();
+        let prog = build_bpf_program(&Some(vec![allow_all.clone(), deny_w])).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::B, 8, 0, "".to_string())
+            .unwrap();
+        assert_eq!(ret, 1, "a partial deny never matches an empty request");
+
+        let deny_rwm = LinuxDeviceCgroupBuilder::default()
+            .allow(false)
+            .typ(LinuxDeviceType::B)
+            .major(8)
+            .minor(0)
+            .access("rwm")
+            .build()
+            .unwrap();
+        let prog = build_bpf_program(&Some(vec![allow_all, deny_rwm])).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::B, 8, 0, "".to_string())
+            .unwrap();
+        assert_eq!(ret, 0, "a full rwm deny decides an empty request");
+
+        let rules = vec![
+            LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .typ(LinuxDeviceType::B)
+                .major(8)
+                .minor(1)
+                .access("rw")
+                .build()
+                .unwrap(),
+        ];
+        let prog = build_bpf_program(&Some(rules)).unwrap();
+        let ret = prog
+            .execute(LinuxDeviceType::B, 8, 0, "".to_string())
+            .unwrap();
+        assert_eq!(ret, 0, "a device mismatch falls through to the default");
+    }
+
+    fn device_rule(
+        typ: LinuxDeviceType,
+        major: Option<i64>,
+        minor: Option<i64>,
+        access: &str,
+        allow: bool,
+    ) -> LinuxDeviceCgroup {
+        let mut builder = LinuxDeviceCgroupBuilder::default()
+            .allow(allow)
+            .typ(typ)
+            .access(access);
+        if let Some(major) = major {
+            builder = builder.major(major);
+        }
+        if let Some(minor) = minor {
+            builder = builder.minor(minor);
+        }
+        builder.build().unwrap()
+    }
+
+    // Reference implementation of the per-access-bit semantics, without BPF:
+    // each requested bit is decided by the last rule that covers it, bits no
+    // rule covers get the default. An empty request is decided by the last
+    // device-matching rule that is an allow or a deny with full rwm access.
+    fn reference_allows(
+        rules: &[LinuxDeviceCgroup],
+        default_allow: bool,
+        typ: LinuxDeviceType,
+        major: u32,
+        minor: u32,
+        access: &str,
+    ) -> bool {
+        let matches_device = |rule: &LinuxDeviceCgroup| {
+            rule.typ().unwrap_or_default() == typ
+                && rule.major().is_none_or(|m| m < 0 || m == major as i64)
+                && rule.minor().is_none_or(|m| m < 0 || m == minor as i64)
+        };
+        let covers = |rule: &LinuxDeviceCgroup, bit: char| {
+            rule.access().as_deref().is_some_and(|a| a.contains(bit))
+        };
+        if access.is_empty() {
+            for rule in rules.iter().rev() {
+                if matches_device(rule)
+                    && (rule.allow()
+                        || (covers(rule, 'r') && covers(rule, 'w') && covers(rule, 'm')))
+                {
+                    return rule.allow();
+                }
+            }
+            return default_allow;
+        }
+        for bit in ['r', 'w', 'm'] {
+            if !access.contains(bit) {
+                continue;
+            }
+            let mut allowed = default_allow;
+            for rule in rules.iter().rev() {
+                if matches_device(rule) && covers(rule, bit) {
+                    allowed = rule.allow();
+                    break;
+                }
+            }
+            if !allowed {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn test_devices_per_access_bit_matches_reference() {
+        let accesses = ["r", "w", "m", "rw", "rm", "wm", "rwm"];
+        let mut universe = Vec::new();
+        for major in [Some(8_i64), None] {
+            for minor in [Some(0_i64), None] {
+                for access in accesses {
+                    for allow in [true, false] {
+                        universe.push(device_rule(LinuxDeviceType::B, major, minor, access, allow));
+                    }
+                }
+            }
+        }
+        assert_eq!(universe.len(), 56);
+
+        let requests = [
+            (LinuxDeviceType::B, 8_u32, 0_u32),
+            (LinuxDeviceType::B, 8, 1),
+            (LinuxDeviceType::B, 9, 0),
+            (LinuxDeviceType::C, 8, 0),
+        ];
+        let request_accesses = ["", "r", "w", "m", "rw", "rm", "wm", "rwm"];
+
+        let check = |rules: &[LinuxDeviceCgroup], default_allow: bool| {
+            let prog = Program::from_rules(rules, default_allow).unwrap();
+            for (typ, major, minor) in requests {
+                for access in request_accesses {
+                    let expected =
+                        reference_allows(rules, default_allow, typ, major, minor, access);
+                    let actual = prog.execute(typ, major, minor, access.to_string()).unwrap();
+                    assert_eq!(
+                        actual, expected as u64,
+                        "rules {rules:?}, default_allow {default_allow}, \
+                         request {typ:?} {major}:{minor} {access:?}"
+                    );
+                }
+            }
+        };
+
+        for default_allow in [true, false] {
+            check(&[], default_allow);
+        }
+        for rule in &universe {
+            for default_allow in [true, false] {
+                check(std::slice::from_ref(rule), default_allow);
+            }
+        }
+        for first in &universe {
+            for second in &universe {
+                for default_allow in [true, false] {
+                    check(&[first.clone(), second.clone()], default_allow);
+                }
+            }
+        }
+
+        // 3000 random lists of length 3 to 8 over the universe extended with type c
+        let mut extended = universe.clone();
+        for major in [Some(8_i64), None] {
+            for minor in [Some(0_i64), None] {
+                for access in accesses {
+                    for allow in [true, false] {
+                        extended.push(device_rule(LinuxDeviceType::C, major, minor, access, allow));
+                    }
+                }
+            }
+        }
+        let mut state = 0x243f_6a88_85a3_08d3_u64; // fixed xorshift64 seed
+        let mut next_rand = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..3000 {
+            let len = 3 + (next_rand() % 6) as usize;
+            let rules: Vec<_> = (0..len)
+                .map(|_| extended[(next_rand() % extended.len() as u64) as usize].clone())
+                .collect();
+            for default_allow in [true, false] {
+                check(&rules, default_allow);
             }
         }
     }

@@ -454,6 +454,16 @@ impl Syscall for LinuxSyscall {
 
     /// set uid and gid for process
     fn set_id(&self, uid: Uid, gid: Gid) -> Result<()> {
+        // An id of -1 tells setresuid(2) and setresgid(2) to keep the current
+        // value, and the call still reports success. The caller would then go
+        // on with its old uid or gid, and the capabilities that come with it.
+        // (uid_t)-1 and (gid_t)-1 can never name a user or a group, so refuse
+        // them up front with EINVAL, as setuid(2) and setgid(2) do.
+        if uid.as_raw() == uid_t::MAX || gid.as_raw() == libc::gid_t::MAX {
+            tracing::error!(?uid, ?gid, "invalid uid or gid");
+            return Err(SyscallError::Nix(nix::Error::EINVAL));
+        }
+
         prctl::set_keep_capabilities(true).map_err(|errno| {
             tracing::error!(?errno, "failed to set keep capabilities to true");
             nix::errno::Errno::from_raw(errno)
@@ -1012,7 +1022,7 @@ mod tests {
     use serial_test::serial;
 
     use super::{LinuxSyscall, MountOption};
-    use crate::syscall::Syscall;
+    use crate::syscall::{Syscall, SyscallError};
 
     #[test]
     #[serial]
@@ -1079,6 +1089,25 @@ mod tests {
         let syscall = LinuxSyscall {};
         assert_eq!(syscall.get_pwuid(0).unwrap().to_str(), Some("root"));
         assert_eq!(syscall.get_pwuid(u32::MAX - 1), None);
+    }
+
+    #[test]
+    fn test_set_id_rejects_minus_one() {
+        // setresuid(2) and setresgid(2) read (uid_t)-1 and (gid_t)-1 as "keep
+        // the current id", so set_id has to refuse either of them.
+        let syscall = LinuxSyscall {};
+        let invalid_uid = unistd::Uid::from_raw(libc::uid_t::MAX);
+        let invalid_gid = unistd::Gid::from_raw(libc::gid_t::MAX);
+        for (uid, gid) in [
+            (invalid_uid, unistd::getgid()),
+            (unistd::getuid(), invalid_gid),
+            (invalid_uid, invalid_gid),
+        ] {
+            assert!(matches!(
+                syscall.set_id(uid, gid),
+                Err(SyscallError::Nix(nix::Error::EINVAL))
+            ));
+        }
     }
 
     #[test]

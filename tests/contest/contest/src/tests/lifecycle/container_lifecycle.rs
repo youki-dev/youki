@@ -7,7 +7,7 @@ use oci_spec::runtime::{LinuxNamespaceBuilder, LinuxNamespaceType, Spec};
 use test_framework::{TestResult, TestableGroup};
 
 use super::{checkpoint, create, delete, exec, kill, start, state};
-use crate::utils::{criu_installed, generate_uuid, prepare_bundle, set_config};
+use crate::utils::{checkpoint_restore_supported, generate_uuid, prepare_bundle, set_config};
 
 /// RAII guard that deletes a named network namespace on drop.
 struct NetnsGuard(String);
@@ -91,6 +91,10 @@ impl Default for ContainerLifecycle {
     }
 }
 
+/// Skip reason for the checkpoint tests.
+const CR_UNSUPPORTED: &str =
+    "checkpoint is not supported: CRIU is not installed, or youki runs without cgroup v2";
+
 impl ContainerLifecycle {
     pub fn new() -> Self {
         let id = generate_uuid();
@@ -158,16 +162,16 @@ impl ContainerLifecycle {
     }
 
     pub fn checkpoint_leave_running(&self) -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_leave_running(self.project_path.path(), &self.container_id)
     }
 
     pub fn checkpoint_leave_running_work_path_tmp(&self) -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_leave_running_work_path_tmp(
@@ -179,8 +183,8 @@ impl ContainerLifecycle {
     // ignore and soft are used as representative cases, as checkpoint behavior
     // primarily differs between ignore and other modes.
     pub fn checkpoint_manage_cgroups_mode_ignore(&self) -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_manage_cgroups_mode_ignore(
@@ -190,8 +194,8 @@ impl ContainerLifecycle {
     }
 
     pub fn checkpoint_manage_cgroups_mode_soft(&self) -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_manage_cgroups_mode_soft(
@@ -201,16 +205,16 @@ impl ContainerLifecycle {
     }
 
     pub fn checkpoint_empty_net_ns(&self) -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_empty_net_ns(self.project_path.path(), &self.container_id)
     }
 
     pub fn checkpoint_page_server(&self) -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_page_server(self.project_path.path(), &self.container_id)
@@ -235,24 +239,24 @@ impl ContainerLifecycle {
     // TODO: Once youki supports restore, move these to `checkpoint_restore` as
     // full checkpoint-and-restore scenario tests. See #3641.
     pub fn checkpoint_link_remap() -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_link_remap()
     }
 
     pub fn checkpoint_tcp_skip_in_flight() -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("CRIU is not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         checkpoint::checkpoint_tcp_skip_in_flight()
     }
 
     pub fn checkpoint_with_external_namespaces() -> TestResult {
-        if !criu_installed() {
-            return TestResult::Skipped("criu not installed".to_string());
+        if !checkpoint_restore_supported() {
+            return TestResult::Skipped(CR_UNSUPPORTED.to_string());
         }
 
         // Create a dedicated lifecycle so the container starts with the right spec

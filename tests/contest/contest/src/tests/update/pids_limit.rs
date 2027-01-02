@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use oci_spec::runtime::{
@@ -8,7 +9,10 @@ use test_framework::{TestResult, test_result};
 
 use super::check_cgroup_value;
 use crate::utils::test_utils::check_container_created;
-use crate::utils::{start_container, test_outside_container, update_container};
+use crate::utils::{
+    LifecycleStatus, WaitTarget, kill_container, start_container, test_outside_container,
+    update_container, wait_for_state,
+};
 
 fn create_spec(cgroup_name: &str) -> Result<Spec> {
     let pids = LinuxPidsBuilder::default()
@@ -80,6 +84,58 @@ pub(crate) fn update_pids_limit_test() -> TestResult {
             .wait()
             .unwrap();
         test_result!(check_cgroup_value(&cgroup_path, "pids.max", "1"));
+
+        TestResult::Passed
+    })
+}
+
+pub(crate) fn update_stopped_container_test() -> TestResult {
+    const CGROUP_NAME: &str = "update_stopped_container";
+    let spec = test_result!(create_spec(CGROUP_NAME));
+
+    test_outside_container(&spec, &|data| {
+        test_result!(check_container_created(&data));
+
+        let id = &data.id;
+        let dir = &data.bundle;
+        let start = test_result!(start_container(id, dir));
+        let output = test_result!(
+            start
+                .wait_with_output()
+                .context("waiting for start command")
+        );
+        if !output.status.success() {
+            return TestResult::Failed(anyhow!(
+                "container start failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+
+        let kill = test_result!(kill_container(id, dir));
+        let output = test_result!(kill.wait_with_output().context("waiting for kill command"));
+        if !output.status.success() {
+            return TestResult::Failed(anyhow!(
+                "container kill failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        test_result!(wait_for_state(
+            id,
+            dir,
+            WaitTarget::Status(LifecycleStatus::Stopped),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+        ));
+
+        let cgroup_path = Path::new("/sys/fs/cgroup/runtime-test").join(CGROUP_NAME);
+        test_result!(check_cgroup_value(&cgroup_path, "pids.max", "20"));
+
+        let mut update = test_result!(update_container(id, dir, &["--pids-limit", "34"]));
+        let status = test_result!(update.wait().context("waiting for update command"));
+        if status.success() {
+            return TestResult::Failed(anyhow!("update unexpectedly accepted a stopped container"));
+        }
+        test_result!(check_cgroup_value(&cgroup_path, "pids.max", "20"));
 
         TestResult::Passed
     })

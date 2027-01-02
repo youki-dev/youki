@@ -64,6 +64,14 @@ test-oci:
 test-contest *TESTNAME: youki-release contest
     sudo {{ cwd }}/scripts/contest.sh {{ cwd }}/youki {{TESTNAME}}
 
+# run rust oci integration tests in rootless mode, as the current user
+test-contest-rootless *TESTNAME: youki-release contest
+    ROOTLESS=1 {{ cwd }}/scripts/contest.sh {{ cwd }}/youki {{TESTNAME}}
+
+# Run the Wasm contest group with one engine (wasmer, wasmedge or wasmtime)
+test-wasm ENGINE:
+    {{ cwd }}/scripts/wasm_test.sh {{ ENGINE }}
+
 # validate rust oci integration tests on runc
 validate-contest-runc *TESTNAME: contest
     sudo RUNTIME_KIND="runc" {{ cwd }}/scripts/contest.sh runc {{TESTNAME}}
@@ -79,6 +87,10 @@ test-dind:
 # test runc compatibility
 test-runc-comp *RUNTIME_BINARY:
     {{ cwd }}/tests/runc/runc_integration_test.sh {{RUNTIME_BINARY}}
+
+# regenerate the runc test pattern from the runc submodule's bats files
+update-runc-test-pattern:
+    {{ cwd }}/tests/runc/update_runc_test_pattern.sh
 
 # run containerd integration tests
 containerd-test: youki-dev
@@ -101,10 +113,22 @@ kind-cluster: bin-kind
 
 # run youki with kind
 test-kind: kind-cluster
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} wait deployment nginx-deployment --for condition=Available=True --timeout=90s
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} get pods -o wide
-    kubectl --context=kind-{{ KIND_CLUSTER_NAME }} delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    #!/usr/bin/env bash
+    set -euo pipefail
+    context=kind-{{ KIND_CLUSTER_NAME }}
+    dump_diagnostics() {
+        echo "::group::nginx-deployment diagnostics"
+        kubectl --context="$context" describe deployment nginx-deployment || true
+        kubectl --context="$context" describe pods --selector app=nginx || true
+        kubectl --context="$context" get events --sort-by=.lastTimestamp || true
+        kubectl --context="$context" logs --selector app=nginx --all-containers --prefix --tail=-1 || true
+        echo "::endgroup::"
+    }
+    trap dump_diagnostics ERR
+    kubectl --context="$context" apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    kubectl --context="$context" wait deployment nginx-deployment --for condition=Available=True --timeout=90s
+    kubectl --context="$context" get pods -o wide
+    kubectl --context="$context" delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
 
 [private]
 kind-cluster-systemd-cgroup: bin-kind
@@ -118,10 +142,22 @@ kind-cluster-systemd-cgroup: bin-kind
 
 # run youki with kind and systemd cgroup enabled (regression test for dbus socket path)
 test-kind-systemd-cgroup: kind-cluster-systemd-cgroup
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} wait deployment nginx-deployment --for condition=Available=True --timeout=90s
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} get pods -o wide
-    kubectl --context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }} delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    #!/usr/bin/env bash
+    set -euo pipefail
+    context=kind-{{ KIND_SYSTEMD_CLUSTER_NAME }}
+    dump_diagnostics() {
+        echo "::group::nginx-deployment diagnostics"
+        kubectl --context="$context" describe deployment nginx-deployment || true
+        kubectl --context="$context" describe pods --selector app=nginx || true
+        kubectl --context="$context" get events --sort-by=.lastTimestamp || true
+        kubectl --context="$context" logs --selector app=nginx --all-containers --prefix --tail=-1 || true
+        echo "::endgroup::"
+    }
+    trap dump_diagnostics ERR
+    kubectl --context="$context" apply -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
+    kubectl --context="$context" wait deployment nginx-deployment --for condition=Available=True --timeout=90s
+    kubectl --context="$context" get pods -o wide
+    kubectl --context="$context" delete -f tests/k8s/runtimeclass.yaml -f tests/k8s/deploy.yaml
 
 # Bin
 

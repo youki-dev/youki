@@ -56,6 +56,13 @@ impl ContainerStatus {
     pub fn can_resume(&self) -> bool {
         matches!(self, ContainerStatus::Paused)
     }
+
+    pub fn can_update(&self) -> bool {
+        matches!(
+            self,
+            ContainerStatus::Created | ContainerStatus::Running | ContainerStatus::Paused
+        )
+    }
 }
 
 impl Display for ContainerStatus {
@@ -337,6 +344,7 @@ mod tests {
         assert!(!cstatus.can_kill());
         assert!(!cstatus.can_pause());
         assert!(!cstatus.can_resume());
+        assert!(!cstatus.can_update());
     }
 
     #[test]
@@ -347,6 +355,7 @@ mod tests {
         assert!(cstatus.can_kill());
         assert!(!cstatus.can_pause());
         assert!(!cstatus.can_resume());
+        assert!(cstatus.can_update());
     }
 
     #[test]
@@ -357,6 +366,7 @@ mod tests {
         assert!(cstatus.can_kill());
         assert!(cstatus.can_pause());
         assert!(!cstatus.can_resume());
+        assert!(cstatus.can_update());
     }
 
     #[test]
@@ -367,6 +377,7 @@ mod tests {
         assert!(!cstatus.can_kill());
         assert!(!cstatus.can_pause());
         assert!(!cstatus.can_resume());
+        assert!(!cstatus.can_update());
     }
 
     #[test]
@@ -377,5 +388,6 @@ mod tests {
         assert!(cstatus.can_kill());
         assert!(!cstatus.can_pause());
         assert!(cstatus.can_resume());
+        assert!(cstatus.can_update());
     }
 }

@@ -302,9 +302,10 @@ impl Mount {
         mount: &SpecMount,
         options: &MountOptions,
         mut mount_channels: Option<&mut MountChannels<'_>>,
-    ) -> Result<()> {
+    ) -> Result<Option<OwnedFd>> {
         tracing::debug!("mounting {:?}", mount);
         let mut mount_option_config = parse_mount(mount)?;
+        let mut deferred_ro_fd = None;
 
         // Spec validation rejects non-bind idmapped mounts, so returning here cannot
         // take a cgroup, proc or sysfs mount away from the type match below.
@@ -313,7 +314,7 @@ impl Mount {
                 MountError::Custom("idmapped mount requires mount fd channel".to_string())
             })?;
             self.mount_idmapped(mount, options, &mount_option_config, mount_channels)?;
-            return Ok(());
+            return Ok(None);
         }
 
         match mount.typ().as_deref() {
@@ -387,34 +388,31 @@ impl Mount {
                     })?;
             }
             _ => {
-                if mount.destination() == Path::new("/dev") {
-                    mount_option_config.flags &= !MsFlags::MS_RDONLY;
-                    self.mount_into_container(
-                        mount,
-                        options.root,
-                        &mount_option_config,
-                        options.label,
-                    )
-                    .map_err(|err| {
-                        tracing::error!("failed to mount /dev: {}", err);
-                        err
-                    })?;
-                } else {
-                    self.mount_into_container(
-                        mount,
-                        options.root,
-                        &mount_option_config,
-                        options.label,
-                    )
+                let defer_readonly = defers_readonly(mount, mount_option_config.flags);
+                if defer_readonly {
+                    // Made read-only by PendingReadonly once the rootfs is set up.
+                    mount_option_config.flags.remove(MsFlags::MS_RDONLY);
+                }
+                self.mount_into_container(mount, options.root, &mount_option_config, options.label)
                     .map_err(|err| {
                         tracing::error!("failed to mount {:?}: {}", mount, err);
                         err
                     })?;
+                if defer_readonly {
+                    // Keep an fd to this mount so that PendingReadonly can make it read-only
+                    // later. The path cannot be used for that: if another mount is stacked on
+                    // the same destination, the path would resolve to that mount instead of
+                    // this one.
+                    //
+                    // This differs from runc, which remounts by path: there the mount on top
+                    // becomes read-only and this one stays writable.
+                    let root = Root::open(options.root)?;
+                    deferred_ro_fd = Some(root.resolve(mount.destination())?.into());
                 }
             }
         }
 
-        Ok(())
+        Ok(deferred_ro_fd)
     }
 
     #[cfg(feature = "v1")]
@@ -877,6 +875,22 @@ impl Mount {
                         Some(src_str),
                         0,
                     )?;
+
+                    // These are superblock flags, so mount_setattr cannot apply them.
+                    for (flag, option) in [
+                        (MsFlags::MS_SYNCHRONOUS, "sync"),
+                        (MsFlags::MS_DIRSYNC, "dirsync"),
+                    ] {
+                        if mount_option_config.flags.contains(flag) {
+                            self.syscall.fsconfig(
+                                fsfd,
+                                linux::FSCONFIG_SET_FLAG as u32,
+                                Some(option),
+                                None,
+                                0,
+                            )?;
+                        }
+                    }
 
                     for opt in data_options.iter().filter(|s| !s.is_empty()) {
                         if let Some((k, v)) = opt.split_once('=') {
@@ -1383,6 +1397,17 @@ fn set_root_label(
         })
 }
 
+/// Whether a read-only tmpfs or /dev mount should be remounted read-only
+/// after rootfs setup, as in runc's `IsReadonlyDeferred()`.
+///
+/// Bind mounts are never deferred: device setup is skipped for a bind-mounted /dev, so nothing
+/// has to be created in it.
+fn defers_readonly(mount: &SpecMount, flags: MsFlags) -> bool {
+    flags.contains(MsFlags::MS_RDONLY)
+        && !is_bind(mount)
+        && (mount.typ().as_deref() == Some("tmpfs") || mount.destination() == Path::new("/dev"))
+}
+
 /// Find parent mount of rootfs in given mount infos
 pub fn find_parent_mount(
     rootfs: &Path,
@@ -1520,6 +1545,113 @@ mod tests {
             fs::metadata(to.path().join("sub/file"))?.uid(),
             fs::metadata(from.path().join("sub/file"))?.uid()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mount_into_container_sync_flags() -> Result<()> {
+        for (options, superblock_options) in [
+            (vec![], vec![]),
+            (vec!["sync"], vec!["sync"]),
+            (vec!["dirsync"], vec!["dirsync"]),
+            (vec!["sync", "dirsync"], vec!["sync", "dirsync"]),
+            (vec!["sync", "async"], vec![]),
+            (vec!["async", "sync"], vec!["sync"]),
+            (vec!["sync", "async", "dirsync"], vec!["dirsync"]),
+        ] {
+            let tmp_dir = tempfile::tempdir()?;
+            let m = Mount::new();
+            let mut options: Vec<String> = options.into_iter().map(String::from).collect();
+            options.extend(
+                [
+                    "size=1m", "mode=777", "ro", "nosuid", "nodev", "noexec", "noatime",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            let mount = SpecMountBuilder::default()
+                .destination(PathBuf::from("/stack"))
+                .typ("tmpfs")
+                .source(PathBuf::from("tmpfs"))
+                .options(options)
+                .build()?;
+            let config = parse_mount(&mount)?;
+
+            m.mount_into_container(&mount, tmp_dir.path(), &config, None)?;
+
+            let syscall = helper_syscall(&m);
+            let mut expected = vec![fsc_str("source", "tmpfs")];
+            expected.extend(superblock_options.into_iter().map(fsc_flag));
+            expected.extend([fsc_str("size", "1m"), fsc_str("mode", "777"), fsc_create()]);
+            assert_eq!(syscall.get_fsconfig_args(), expected);
+            let attrs = syscall.get_mount_setattr_args();
+            assert_eq!(attrs.len(), 1);
+            assert_eq!(
+                attrs[0].attr_set,
+                linux::MOUNT_ATTR_RDONLY
+                    | linux::MOUNT_ATTR_NOSUID
+                    | linux::MOUNT_ATTR_NODEV
+                    | linux::MOUNT_ATTR_NOEXEC
+                    | linux::MOUNT_ATTR_NOATIME,
+            );
+            assert_eq!(attrs[0].attr_clr, linux::MOUNT_ATTR__ATIME);
+            assert!(syscall.get_mount_args().is_empty());
+            assert_eq!(syscall.get_fsmount_args().len(), 1);
+            assert_eq!(syscall.get_move_mount_args().len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mount_into_container_sync_flags_fallback() -> Result<()> {
+        for options in [vec!["sync"], vec!["dirsync"], vec!["sync", "dirsync"]] {
+            let tmp_dir = tempfile::tempdir()?;
+            let m = Mount::new();
+            let mount = SpecMountBuilder::default()
+                .destination(PathBuf::from("/stack"))
+                .typ("tmpfs")
+                .source(PathBuf::from("tmpfs"))
+                .options(options.into_iter().map(String::from).collect::<Vec<_>>())
+                .build()?;
+            let config = parse_mount(&mount)?;
+            let syscall = helper_syscall(&m);
+            syscall.set_ret_err(ArgName::Fsconfig, || Err(SyscallError::Nix(Errno::EINVAL)));
+
+            m.mount_into_container(&mount, tmp_dir.path(), &config, None)?;
+
+            let calls = syscall.get_mount_args();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].flags, config.flags);
+            assert!(syscall.get_fsmount_args().is_empty());
+            assert!(syscall.get_move_mount_args().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mount_into_container_sync_flags_fallback_error() -> Result<()> {
+        for options in [vec!["sync"], vec!["dirsync"], vec!["sync", "dirsync"]] {
+            let tmp_dir = tempfile::tempdir()?;
+            let m = Mount::new();
+            let mount = SpecMountBuilder::default()
+                .destination(PathBuf::from("/stack"))
+                .typ("tmpfs")
+                .source(PathBuf::from("tmpfs"))
+                .options(options.into_iter().map(String::from).collect::<Vec<_>>())
+                .build()?;
+            let config = parse_mount(&mount)?;
+            let syscall = helper_syscall(&m);
+            syscall.set_ret_err(ArgName::Fsconfig, || Err(SyscallError::Nix(Errno::EINVAL)));
+            // A rejection by the legacy fallback must also fail container creation.
+            syscall.set_ret_err(ArgName::Mount, || Err(SyscallError::Nix(Errno::EOPNOTSUPP)));
+
+            assert!(matches!(
+                m.mount_into_container(&mount, tmp_dir.path(), &config, None),
+                Err(MountError::Syscall(SyscallError::Nix(Errno::EOPNOTSUPP)))
+            ));
+            assert!(syscall.get_fsmount_args().is_empty());
+            assert!(syscall.get_move_mount_args().is_empty());
+        }
         Ok(())
     }
 
@@ -2408,6 +2540,56 @@ mod tests {
     }
 
     #[test]
+    fn setup_idmapped_mount_preserves_readonly_for_bind_mounted_dev() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let mount = SpecMountBuilder::default()
+            .destination("/dev")
+            .typ("bind")
+            .source(source.path())
+            .options(vec![
+                "rbind".to_string(),
+                "ro".to_string(),
+                "idmap".to_string(),
+            ])
+            .build()?;
+        let options = MountOptions {
+            root: root.path(),
+            label: None,
+            cgroup_ns: false,
+        };
+
+        let mounter = Mount::new();
+        setup_idmapped_mount_with_fd_reply(&mounter, &mount, &options)?;
+        let attrs = helper_syscall(&mounter).get_mount_setattr_args();
+        assert_ne!(attrs[0].attr_set & linux::MOUNT_ATTR_RDONLY, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_mount_preserves_readonly_for_bind_mounted_dev() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let mount = SpecMountBuilder::default()
+            .destination("/dev")
+            .typ("bind")
+            .source(source.path())
+            .options(vec!["rbind".to_string(), "ro".to_string()])
+            .build()?;
+        let options = MountOptions {
+            root: root.path(),
+            label: None,
+            cgroup_ns: false,
+        };
+
+        let mounter = Mount::new();
+        mounter.setup_mount(&mount, &options, None)?;
+        let attrs = helper_syscall(&mounter).get_mount_setattr_args();
+        assert_ne!(attrs[0].attr_set & linux::MOUNT_ATTR_RDONLY, 0);
+        Ok(())
+    }
+
+    #[test]
     fn setup_mount_proc_fails_if_destination_is_symlink() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let rootfs = tmp.path();
@@ -2608,6 +2790,78 @@ mod tests {
         assert!(err.contains("is on the top of rootfs"));
         assert!(helper_syscall(&m).get_move_mount_args().is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_defers_readonly() -> Result<()> {
+        for (typ, dest, opts, want) in [
+            ("tmpfs", "/etc", &["ro"][..], true),
+            ("tmpfs", "/etc", &["rw"][..], false),
+            ("tmpfs", "/dev", &["ro"][..], true),
+            ("bind", "/dev", &["rbind", "ro"][..], false),
+            ("bind", "/dev/", &["rbind", "ro"][..], false),
+            ("bind", "/dev/shm", &["rbind", "ro"][..], false),
+            ("bind", "/etc", &["rbind", "ro"][..], false),
+            ("mqueue", "/dev/mqueue", &["ro"][..], false),
+        ] {
+            let mount = SpecMountBuilder::default()
+                .destination(PathBuf::from(dest))
+                .typ(typ)
+                .source(typ)
+                .options(opts.iter().map(|o| o.to_string()).collect::<Vec<_>>())
+                .build()?;
+            let flags = parse_mount(&mount)?.flags;
+            assert_eq!(
+                defers_readonly(&mount, flags),
+                want,
+                "{typ} {dest} {opts:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn setup_mount_ro_tmpfs_is_mounted_rw() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let options = MountOptions {
+            root: tmp.path(),
+            label: None,
+            cgroup_ns: true,
+        };
+        let mount = SpecMountBuilder::default()
+            .destination(PathBuf::from("/etc"))
+            .typ("tmpfs")
+            .source("tmpfs")
+            .options(vec!["ro".to_string(), "nosuid".to_string()])
+            .build()?;
+
+        let m = Mount::new();
+        let deferred_ro_fd = m.setup_mount(&mount, &options, None)?;
+        assert!(deferred_ro_fd.is_some());
+
+        let setattr = helper_syscall(&m).get_mount_setattr_args();
+        assert_eq!(setattr.len(), 1);
+        assert_eq!(setattr[0].attr_set, linux::MOUNT_ATTR_NOSUID);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_mount_rw_tmpfs_is_not_deferred() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let options = MountOptions {
+            root: tmp.path(),
+            label: None,
+            cgroup_ns: true,
+        };
+        let mount = SpecMountBuilder::default()
+            .destination(PathBuf::from("/run"))
+            .typ("tmpfs")
+            .source("tmpfs")
+            .options(vec!["rw".to_string()])
+            .build()?;
+
+        assert!(Mount::new().setup_mount(&mount, &options, None)?.is_none());
         Ok(())
     }
 }

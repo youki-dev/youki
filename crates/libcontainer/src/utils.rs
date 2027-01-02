@@ -371,12 +371,62 @@ where
     unreachable!("retry loop completed without returning a result.");
 }
 
+/// Converts a sysctl name to use `sep` (`.` or `/`) as its separator, the way
+/// sysctl.d(5) reads names: if the first separator is not `sep`, dots and
+/// slashes are swapped. `net.ipv4.conf.eth0/100.rp_filter` and
+/// `net/ipv4/conf/eth0.100/rp_filter` name the same file.
+pub fn normalize_sysctl_name(name: &str, sep: char) -> String {
+    match name.find(['.', '/']) {
+        Some(i) if !name[i..].starts_with(sep) => name
+            .chars()
+            .map(|c| match c {
+                '.' => '/',
+                '/' => '.',
+                c => c,
+            })
+            .collect(),
+        _ => name.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::{Result, bail};
 
     use super::*;
     use crate::syscall::syscall::create_syscall;
+
+    #[test]
+    fn test_normalize_sysctl_name() {
+        let cases = [
+            ("kernel.shmmax", '.', "kernel.shmmax"),
+            ("kernel/shmmax", '.', "kernel.shmmax"),
+            ("kernel.shmmax", '/', "kernel/shmmax"),
+            (
+                "net.ipv4.conf.eth0/100.rp_filter",
+                '/',
+                "net/ipv4/conf/eth0.100/rp_filter",
+            ),
+            (
+                "net/ipv4/conf/eth0.100/rp_filter",
+                '/',
+                "net/ipv4/conf/eth0.100/rp_filter",
+            ),
+            (
+                "net/ipv4/conf/eth0.100/rp_filter",
+                '.',
+                "net.ipv4.conf.eth0/100.rp_filter",
+            ),
+            ("noseparator", '/', "noseparator"),
+        ];
+        for (name, sep, want) in cases {
+            assert_eq!(
+                normalize_sysctl_name(name, sep),
+                want,
+                "{name} with {sep:?}"
+            );
+        }
+    }
 
     #[test]
     pub fn test_get_unix_user() {

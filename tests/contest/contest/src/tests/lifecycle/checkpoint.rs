@@ -10,8 +10,8 @@ use test_framework::TestResult;
 
 use super::{create, get_result_from_output, start};
 use crate::utils::{
-    State, delete_container, generate_uuid, get_runtime_path, kill_container, prepare_bundle,
-    set_config, wait_container_running,
+    State, checkpoint_command, delete_container, generate_uuid, get_runtime_path, kill_container,
+    prepare_bundle, set_config, wait_container_running,
 };
 
 // Simple function to figure out the PID of the first container process
@@ -144,10 +144,7 @@ fn checkpoint(
         .stderr(Stdio::piped())
         .arg("--root")
         .arg(project_path.join("runtime"))
-        .arg(match runtime_path {
-            _ if runtime_path.ends_with("youki") => "checkpointt",
-            _ => "checkpoint",
-        })
+        .arg(checkpoint_command())
         .arg("--image-path")
         .arg(image_path);
     let checkpoint = cmd
@@ -558,6 +555,7 @@ pub fn checkpoint_tcp_skip_in_flight() -> TestResult {
         format!(
             "until ip addr show lo | grep -q 127.0.0.1; do sleep 0.1; done; \
              tcpsvd -c 0 0.0.0.0 {PORT} sleep 100000 & \
+             until netstat -ltn | grep -q ':{PORT} '; do sleep 0.1; done; \
              sleep 100000 | nc 127.0.0.1 {PORT} & \
              while true; do sleep 1; done"
         ),

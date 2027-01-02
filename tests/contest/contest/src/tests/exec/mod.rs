@@ -31,7 +31,15 @@ pub fn get_exec_test() -> TestGroup {
         "ignore_paused_test",
         Box::new(ignore_paused_test::ignore_paused_test),
     );
-    let cgroup_test = Test::new("cgroup_test", Box::new(cgroup_test::cgroup_test));
+    let cgroup_flag_test = Test::new("cgroup_flag_test", Box::new(cgroup_test::cgroup_flag_test));
+    let cgroup_nested_inference_test = Test::new(
+        "cgroup_nested_inference_test",
+        Box::new(cgroup_test::cgroup_nested_inference_test),
+    );
+    let cgroup_top_level_test = Test::new(
+        "cgroup_top_level_test",
+        Box::new(cgroup_test::cgroup_top_level_test),
+    );
     let no_capabilities_test = Test::new(
         "no_capabilities_test",
         Box::new(cap_test::get_test_no_capabilities),
@@ -61,7 +69,9 @@ pub fn get_exec_test() -> TestGroup {
     test_group.add(vec![
         Box::new(preserve_fds_test),
         Box::new(ignore_paused_test),
-        Box::new(cgroup_test),
+        Box::new(cgroup_flag_test),
+        Box::new(cgroup_nested_inference_test),
+        Box::new(cgroup_top_level_test),
         Box::new(no_capabilities_test),
         Box::new(unset_bounding_capabilities_test),
         Box::new(new_privileges_test),

@@ -1,5 +1,65 @@
 # Changelog
 
+## [v0.9.0](https://github.com/youki-dev/youki/compare/v0.8.0...v0.9.0) - 2026-12-22
+
+### 💥 Breaking Changes
+- fix(libcontainer): inherit the container's process settings in exec by @mohitmishra786 in https://github.com/youki-dev/youki/pull/3966
+### 💪 Improvements
+- feat(contest): add an opt-in rootless mode with a create/start smoke test by @ARMeeru in https://github.com/youki-dev/youki/pull/3960
+- fix(libcontainer): Join a tenant container to the landlord init process’s sub-cgroup when applicable by @logica0419 in https://github.com/youki-dev/youki/pull/3564
+### 🐛 Bug Fixes
+- fix(libcontainer): reject seccomp errnoRet for actions without an errno by @mateuscmtropical in https://github.com/youki-dev/youki/pull/3922
+- feat(youki): support --cpuset-cpus and --cpuset-mems in youki update by @ARMeeru in https://github.com/youki-dev/youki/pull/3921
+- fix(libcontainer): open /dev/null read-write in reopen_dev_null by @utam0k in https://github.com/youki-dev/youki/pull/3947
+- make the benchmark workflow build the PR and run again by @utam0k in https://github.com/youki-dev/youki/pull/3948
+- fix(libcontainer): check proc-safety on the resolved mountpoint by @saku3 in https://github.com/youki-dev/youki/pull/3846
+- fix(youki): print the error of a failed exec or run to stderr with --log by @saku3 in https://github.com/youki-dev/youki/pull/3949
+- keep stdin open for script in the runc integration test by @utam0k in https://github.com/youki-dev/youki/pull/3955
+- fix(libcgroups): load the device program when RLIMIT_MEMLOCK cannot be raised by @utam0k in https://github.com/youki-dev/youki/pull/3956
+- fix(libcontainer): don't take std::env's lock in the default setup_envs by @NopeCharon in https://github.com/youki-dev/youki/pull/3901
+- fix(libcontainer): record the systemd cgroup manager forced by a user namespace by @ItzExotical in https://github.com/youki-dev/youki/pull/3793
+- fix(libcontainer): check executable access with the effective credentials by @hayama17 in https://github.com/youki-dev/youki/pull/3967
+- add the members permission to request team reviewers by @utam0k in https://github.com/youki-dev/youki/pull/3990
+- fix(youki): append to existing log files instead of overwriting them by @zl86790 in https://github.com/youki-dev/youki/pull/4000
+- fix(libcontainer): skip device setup for a bind-mounted /dev by @KevinGuo1007 in https://github.com/youki-dev/youki/pull/4017
+### 📖 Documentation improvements
+- update the README demo and show how to use libcontainer by @utam0k in https://github.com/youki-dev/youki/pull/3937
+- add THREAT_MODEL.md by @utam0k in https://github.com/youki-dev/youki/pull/3903
+- docs: add donkomura as reviewer by @donkomura in https://github.com/youki-dev/youki/pull/3983
+- move the documentation from mdBook to VitePress by @utam0k in https://github.com/youki-dev/youki/pull/3962
+- docs: create the basic usage tutorial in the repository root by @kevinWangSheng in https://github.com/youki-dev/youki/pull/3963
+### 🧪 Test improvements and Misc Fixes
+- test(contest):register test groups with inventory instead of listing by @saku3 in https://github.com/youki-dev/youki/pull/3918
+- refactor(libcgroups): Extract systemd CgroupsPath into its own module by @logica0419 in https://github.com/youki-dev/youki/pull/3935
+- ask a release captain four weeks after each release by @utam0k in https://github.com/youki-dev/youki/pull/3936
+- refactor(libcgroups): build the device Emulator in one place by @MannXo in https://github.com/youki-dev/youki/pull/3914
+- test: Re-enable 13 passing runc compatibility tests by @samarthsarda9 in https://github.com/youki-dev/youki/pull/3953
+- fix(contest): tolerate repeated carriage returns in saw_line by @ARMeeru in https://github.com/youki-dev/youki/pull/3954
+- perf(libcontainer): call Root::mkdir_all only when a parent directory is missing by @utam0k in https://github.com/youki-dev/youki/pull/3957
+- test: re-enable 12 runc compatibility tests that now pass by @mohitmishra786 in https://github.com/youki-dev/youki/pull/3964
+- ci(benchmark): move the benchmark into scripts/benchmark_exec.sh by @nayuta723 in https://github.com/youki-dev/youki/pull/3977
+- docs: add @ARMeeru as a reviewer by @ARMeeru in https://github.com/youki-dev/youki/pull/3982
+- fix(libcontainer): reject 'u' and 'p' device cgroup rules in the spec validator by @bardrop in https://github.com/youki-dev/youki/pull/3913
+- test(contest): keep the userns workload alive until delete --force by @ItzExotical in https://github.com/youki-dev/youki/pull/3987
+- perf(youki): re-execute from a read-only clone instead of a memfd copy by @utam0k in https://github.com/youki-dev/youki/pull/3970
+- request reviewers when a pull request is opened by @utam0k in https://github.com/youki-dev/youki/pull/3975
+- feat(libcontainer): add Container::update for cgroup resources by @aayush0325 in https://github.com/youki-dev/youki/pull/3958
+- test(contest): add cgroup v2 device integration tests by @ARMeeru in https://github.com/youki-dev/youki/pull/3943
+- fix(contest): wait for tcpsvd to listen before starting nc by @aayush0325 in https://github.com/youki-dev/youki/pull/3992
+- test(contest): add device rules update test by @moz-sec in https://github.com/youki-dev/youki/pull/3951
+- Only set non-dumpable when joining existing namespaces. by @Eric5342 in https://github.com/youki-dev/youki/pull/3946
+### Other Changes
+- (auto merged) chore(deps): bump the patch group with 2 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3932
+- chore(deps): bump the wasmtime group with 2 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3931
+- (auto merged) chore(deps): bump anyhow from 1.0.104 to 1.0.105 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3944
+- (auto merged) chore(deps): bump pathrs from 0.2.6 to 0.2.7 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3959
+- (auto merged) chore(deps): bump which from 8.0.6 to 8.0.7 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3984
+- (auto merged) chore(deps): bump serde_json from 1.0.154 to 1.0.156 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3986
+- (auto merged) chore(deps): bump the patch group with 4 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3994
+- (auto merged) chore(deps): bump tokio from 1.54.1 to 1.54.2 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/3997
+- (auto merged) chore(deps): bump wasmtime-wasi from 51.0.0 to 51.0.1 in the wasmtime group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4004
+- (auto merged) chore(deps): bump the patch group across 1 directory with 5 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4016
+
 ## [v0.8.0](https://github.com/youki-dev/youki/compare/v0.7.0...v0.8.0) - 2026-11-23
 
 ### 💥 Breaking Changes

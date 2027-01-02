@@ -1075,7 +1075,13 @@ pub fn validate_process_user(spec: &Spec) {
         eprintln!("error due to gid want {}, got {}", expected_gid, gid)
     }
 
-    if let Err(e) = validate_additional_gids(process.user().additional_gids().as_ref().unwrap()) {
+    if let Err(e) = validate_additional_gids(
+        process
+            .user()
+            .additional_gids()
+            .as_deref()
+            .unwrap_or_default(),
+    ) {
         eprintln!("error additional gids {e}");
     }
 
@@ -1088,7 +1094,7 @@ pub fn validate_process_user(spec: &Spec) {
 }
 
 // validate_additional_gids function is used to validate additional groups of user
-fn validate_additional_gids(expected_gids: &Vec<u32>) -> Result<()> {
+fn validate_additional_gids(expected_gids: &[u32]) -> Result<()> {
     let current_gids = getgroups().unwrap();
 
     if expected_gids.len() != current_gids.len() {
@@ -1286,6 +1292,35 @@ pub fn validate_masked_paths(spec: &Spec) {
                     return;
                 }
             }
+        }
+    }
+}
+
+// The masked paths are symlinks, and the last argument of the process is the
+// file or directory they point to, which must be masked too.
+pub fn validate_masked_paths_symlink(spec: &Spec) {
+    validate_masked_paths(spec);
+
+    let args = spec.process().as_ref().unwrap().args().as_ref().unwrap();
+    let target = Path::new(args.last().unwrap());
+    match test_read_access(target) {
+        Ok(true) => eprintln!(
+            "in masked paths, expected {target:?}, the target of a masked symlink, to be masked, but was found readable",
+        ),
+        Ok(false) => { /* This is expected */ }
+        Err(e) => {
+            eprintln!("in masked paths, error in testing read access for path {target:?} : {e:?}")
+        }
+    }
+
+    // A directory is masked with a read-only tmpfs. A file is masked with /dev/null,
+    // which stays writable.
+    if target.is_dir() {
+        match test_dir_write_access(args.last().unwrap()) {
+            Err(e) if e.raw_os_error() == Some(libc::EROFS) => { /* This is expected */ }
+            res => eprintln!(
+                "in masked paths, expected writing to {target:?} to fail with EROFS, got {res:?}"
+            ),
         }
     }
 }
@@ -1827,6 +1862,51 @@ pub fn validate_tmpfs(spec: &Spec) {
     }
 }
 
+/// Checks in mountinfo that every tmpfs in the spec is read-only or writable as its "ro"
+/// option says.
+pub fn validate_tmpfs_readonly(spec: &Spec) {
+    let mounts = spec.mounts().as_deref().unwrap_or_default();
+    let mountinfo: Vec<MountInfo> = match Process::myself().and_then(|p| p.mountinfo()) {
+        std::result::Result::Ok(mi) => mi.into_iter().collect(),
+        Err(e) => {
+            eprintln!("failed to read mountinfo: {e}");
+            return;
+        }
+    };
+
+    for (i, mount) in mounts.iter().enumerate() {
+        if mount.typ().as_deref() != Some("tmpfs") {
+            continue;
+        }
+        let dest = mount.destination();
+        let readonly = mount
+            .options()
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|o| o == "ro");
+
+        // Mounts stacked on the same destination are listed in mountinfo in the order they
+        // were mounted, so the n-th spec mount on a destination is the n-th entry for it.
+        let nth = mounts[..i]
+            .iter()
+            .filter(|m| m.destination() == dest)
+            .count();
+        match mountinfo.iter().filter(|m| m.mount_point == *dest).nth(nth) {
+            // A mount refuses writes if either the mount or its superblock is read-only.
+            Some(info)
+                if (info.mount_options.contains_key("ro")
+                    || info.super_options.contains_key("ro"))
+                    == readonly => {}
+            Some(info) => eprintln!(
+                "mount #{nth} on {dest:?} has options {:?} and super options {:?}, expected readonly={readonly}",
+                info.mount_options, info.super_options
+            ),
+            None => eprintln!("mount #{nth} on {dest:?} not found in mountinfo"),
+        }
+    }
+}
+
 pub fn validate_mount_label(spec: &Spec) {
     let Some(label) = spec
         .linux()
@@ -1927,9 +2007,11 @@ fn spec_allows_device(
 }
 
 /// Opens each block device node the spec has the runtime create (`linux.devices`) and checks
-/// that reading it is allowed or denied as the spec's device cgroup rules say. Only block
-/// devices: the runtime's default rules (the same list in runc and youki) allow a few char
-/// devices whatever the spec says, so a char node cannot be checked from the spec alone.
+/// that reading and writing it are allowed or denied as the spec's device cgroup rules say.
+/// Each node is also opened for reading and writing at once. The write check opens the device
+/// without writing data. Only block devices: the runtime's default rules (the same list in runc
+/// and youki) allow a few char devices whatever the spec says, so a char node cannot be checked
+/// from the spec alone.
 pub fn validate_device_cgroup(spec: &Spec) {
     let block_nodes: Vec<_> = spec
         .linux()
@@ -1947,22 +2029,32 @@ pub fn validate_device_cgroup(spec: &Spec) {
     for node in block_nodes {
         let path = node.path();
         let (major, minor) = (node.major(), node.minor());
-        let expected = spec_allows_device(spec, LinuxDeviceType::B, major, minor, 'r');
-        let result = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path);
-        // The device cgroup answers before the driver does, so EPERM is the only error it
-        // can give; whether a disk with that number exists on the host is not the question.
-        let denied = matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EPERM));
-        if denied == expected {
-            eprintln!(
-                "error due to reading block device {} ({major}:{minor}) being {}, the spec's \
-                 device rules {} it: {result:?}",
-                path.display(),
-                if denied { "denied" } else { "allowed" },
-                if expected { "allow" } else { "deny" },
-            );
+        let allows = |access| spec_allows_device(spec, LinuxDeviceType::B, major, minor, access);
+        let probes = [
+            (true, false, "reading"),
+            (false, true, "writing"),
+            (true, true, "reading and writing"),
+        ];
+        for (read, write, verb) in probes {
+            let expected = (!read || allows('r')) && (!write || allows('w'));
+            let result = fs::OpenOptions::new()
+                .read(read)
+                .write(write)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path);
+            // The device cgroup answers before the driver does, so EPERM is the only error
+            // it can give; whether a disk with that number exists on the host is not the
+            // question.
+            let denied = matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EPERM));
+            if denied == expected {
+                eprintln!(
+                    "error due to {verb} block device {} ({major}:{minor}) being {}, the spec's \
+                     device rules {} it: {result:?}",
+                    path.display(),
+                    if denied { "denied" } else { "allowed" },
+                    if expected { "allow" } else { "deny" },
+                );
+            }
         }
     }
 }

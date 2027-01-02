@@ -34,6 +34,7 @@ fn main() {
         // #endregion example_runtimetest_main
         "readonly_paths" => tests::validate_readonly_paths(&spec),
         "masked_paths" => tests::validate_masked_paths(&spec),
+        "masked_paths_symlink" => tests::validate_masked_paths_symlink(&spec),
         "set_host_name" => tests::validate_hostname(&spec),
         "mounts_recursive" => tests::validate_mounts_recursive(&spec),
         "mounts_recursive_rbind_ro" => tests::validate_mounts_recursive_rbind_ro(),
@@ -70,6 +71,7 @@ fn main() {
         "default_symlinks" => tests::validate_default_symlinks(&spec),
         "tmpcopyup" => tests::validate_tmpcopyup(&spec),
         "tmpfs" => tests::validate_tmpfs(&spec),
+        "tmpfs_readonly" => tests::validate_tmpfs_readonly(&spec),
         "mount_label" => tests::validate_mount_label(&spec),
         "cgroup_mount_label" => tests::validate_cgroup_mount_label(&spec),
         _ => eprintln!("error due to unexpected execute test name: {execute_test}"),

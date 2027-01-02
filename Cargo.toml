@@ -17,7 +17,7 @@ flate2 = "1.1"
 inventory = "0.3.25"
 libbpf-sys = "1.6.4"
 libc = "0.2.186"
-liboci-cli = { version = "0.8.0", path = "crates/liboci-cli" } # MARK: Version
+liboci-cli = { version = "0.9.0", path = "crates/liboci-cli" } # MARK: Version
 libseccomp = "0.4.0"
 mockall = "0.15.0"
 netlink-packet-core = "0.9.0"
@@ -50,12 +50,12 @@ tracing = "0.1.44"
 tracing-journald = "0.3.2"
 tracing-subscriber = "0.3.23"
 uuid = "1.23"
-vergen-gitcl = "9.1.0"
+vergen-gitcl = "10.1.0"
 wasmedge-sdk = { version = "0.14.0", default-features = false }
 wasmer = "7.0.1"
 wasmer-wasix = "0.702.1"
-wasmtime = "51.0.0"
-wasmtime-wasi = { version = "51.0.0", default-features = false }
+wasmtime = "52.0.1"
+wasmtime-wasi = { version = "52.0.1", default-features = false }
 which = "8.0.3"
 
 [profile.release]

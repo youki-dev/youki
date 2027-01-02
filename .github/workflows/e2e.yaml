@@ -38,6 +38,35 @@ jobs:
           name: youki-${{ matrix.arch }}-${{ matrix.libc }}
           path: youki
 
+  # Build contest and runtimetest once per arch. They do not depend on the libc of youki.
+  contest-build:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain and cache
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install just
+        uses: taiki-e/install-action@just
+      - name: Install requirements
+        run: sudo env PATH=$PATH just ci-prepare
+      - name: Build integration tests
+        run: just contest
+      - name: Upload contest binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: contest-${{ matrix.arch }}
+          path: |
+            contest
+            runtimetest
+
   containerd-integration-tests:
     runs-on: ubuntu-24.04
     needs: [youki-build]
@@ -175,7 +204,7 @@ jobs:
 
   oci-validation-rust:
     runs-on: ${{ matrix.runner }}
-    needs: [youki-build]
+    needs: [youki-build, contest-build]
     timeout-minutes: 20
     strategy:
       matrix:
@@ -190,14 +219,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Setup Rust toolchain and cache
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-      - name: Install just
-        uses: taiki-e/install-action@just
-      - name: Install requirements
-        run: sudo env PATH=$PATH just ci-prepare
       - name: Install CRIU from source
         run: |
+          sudo apt-get -y update
           sudo apt-get install -y \
             libcap-dev libnet1-dev libnl-3-dev uuid-dev \
             libprotobuf-c-dev libprotobuf-dev protobuf-c-compiler protobuf-compiler
@@ -210,17 +234,49 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: youki-${{ matrix.arch }}-${{ matrix.libc }}
+      - name: Download contest binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: contest-${{ matrix.arch }}
       - name: Add the permission to run
-        run: chmod +x ./youki
-      - name: Build integration tests
-        run: just contest
+        run: chmod +x ./youki ./contest ./runtimetest
       - name: Validate tests on youki
         run: sudo ./scripts/contest.sh "$PWD/youki"
+
+  # Run the contest groups that support rootless mode as a non-root user.
+  contest-rootless:
+    runs-on: ubuntu-24.04
+    needs: [youki-build, contest-build]
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        arch: [ "x86_64" ]
+        libc: [ "gnu", "musl" ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install just
+        uses: taiki-e/install-action@just
+      - name: Download youki binary
+        uses: actions/download-artifact@v4
+        with:
+          name: youki-${{ matrix.arch }}-${{ matrix.libc }}
+      - name: Download contest binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: contest-${{ matrix.arch }}
+      - name: Add the permission to run
+        run: chmod +x ./youki ./contest ./runtimetest
+      - name: Disable AppArmor restrictions
+        run: echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      - name: Validate tests on youki (rootless)
+        # youki creates the cgroup through the systemd user session bus in XDG_RUNTIME_DIR.
+        # --no-deps keeps the downloaded youki binary instead of rebuilding it.
+        run: XDG_RUNTIME_DIR="/run/user/$(id -u)" just --no-deps test-contest-rootless
 
   # Run contest on Fedora with SELinux enforcing.
   fedora-contest:
     runs-on: ubuntu-24.04
-    needs: [youki-build]
+    needs: [youki-build, contest-build]
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -229,20 +285,16 @@ jobs:
         libc: [ "gnu", "musl" ]
     steps:
       - uses: actions/checkout@v4
-      - name: Setup Rust toolchain and cache
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-      - name: Install just
-        uses: taiki-e/install-action@just
-      - name: Install requirements
-        run: sudo env PATH=$PATH just ci-prepare
       - name: Download youki binary
         uses: actions/download-artifact@v4
         with:
           name: youki-${{ matrix.arch }}-${{ matrix.libc }}
+      - name: Download contest binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: contest-${{ matrix.arch }}
       - name: Add the permission to run
-        run: chmod +x ./youki
-      - name: Build integration tests
-        run: just contest
+        run: chmod +x ./youki ./contest ./runtimetest
 
       - name: Set up Lima
         uses: lima-vm/lima-actions/setup@v1
