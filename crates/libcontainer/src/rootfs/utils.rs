@@ -145,6 +145,7 @@ pub fn parse_mount(m: &Mount) -> std::result::Result<MountOptionConfig, MountErr
         for option in options {
             match option.as_str() {
                 IDMAP_FLAG => {
+                    apply_recursive_idmap = false;
                     continue;
                 }
                 RIDMAP_FLAG => {
@@ -681,6 +682,29 @@ mod tests {
             mount_option_config
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_mount_idmap_option_order() -> Result<()> {
+        for (options, expected_recursive) in [
+            (vec!["rbind", "ridmap", "idmap"], false),
+            (vec!["rbind", "idmap", "ridmap"], true),
+        ] {
+            let mount = MountBuilder::default()
+                .options(
+                    options
+                        .iter()
+                        .map(|option| option.to_string())
+                        .collect::<Vec<_>>(),
+                )
+                .build()?;
+            let config = parse_mount(&mount)?;
+            assert_eq!(
+                config.apply_recursive_idmap, expected_recursive,
+                "{options:?}"
+            );
+        }
         Ok(())
     }
 
