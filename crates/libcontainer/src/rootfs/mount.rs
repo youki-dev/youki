@@ -403,6 +403,7 @@ impl Mount {
             rec_attr: None,
             propagation_flags: vec![],
             tmpcopyup: false,
+            clear_rdonly: false,
         };
 
         self.mount_into_container(
@@ -543,6 +544,14 @@ impl Mount {
                 mount_option_config
                     .propagation_flags
                     .push(MsFlags::MS_PRIVATE);
+
+                // "rro" makes the mount read-only through rec_attr, not through the flags.
+                let read_only = mount_option_config.flags.contains(MsFlags::MS_RDONLY)
+                    || mount_option_config
+                        .rec_attr
+                        .as_ref()
+                        .is_some_and(|attr| attr.attr_set & linux::MOUNT_ATTR_RDONLY != 0);
+                mount_option_config.clear_rdonly = !read_only;
                 host_mount
             };
 
@@ -568,19 +577,6 @@ impl Mount {
                 tracing::error!("failed to bind mount cgroup hierarchy: {}", err);
                 err
             })?;
-
-            // "rro" makes the mount read-only through rec_attr, not through the flags.
-            let read_only = mount_option_config.flags.contains(MsFlags::MS_RDONLY)
-                || mount_option_config
-                    .rec_attr
-                    .as_ref()
-                    .is_some_and(|attr| attr.attr_set & linux::MOUNT_ATTR_RDONLY != 0);
-            if !options.cgroup_ns && !read_only {
-                self.clear_inherited_rdonly(options.root, cgroup_mount.destination())
-                    .inspect_err(|err| {
-                        tracing::error!("failed to make the cgroup mount writable: {}", err);
-                    })?;
-            }
         }
 
         Ok(())
@@ -588,10 +584,10 @@ impl Mount {
 
     /// A bind mount is read-only if its source is. Clear that, so that a container that asks
     /// for a writable mount gets one, as it does with a new mount and with runc.
-    #[cfg(feature = "v2")]
-    fn clear_inherited_rdonly(&self, rootfs: &Path, container_dest: &Path) -> Result<()> {
-        let root = Root::open(rootfs)?;
-        let dest: OwnedFd = root.resolve(container_dest)?.into();
+    ///
+    /// `mount_fd` is the mount from open_tree, before it is attached. Finding the mount by its
+    /// destination afterwards could lead to a different one.
+    fn clear_inherited_rdonly(&self, mount_fd: BorrowedFd) -> Result<()> {
         let mount_attr = linux::MountAttr {
             attr_set: 0,
             attr_clr: linux::MOUNT_ATTR_RDONLY,
@@ -600,7 +596,7 @@ impl Mount {
         };
 
         match self.syscall.mount_setattr(
-            dest.as_fd(),
+            mount_fd,
             Path::new(""),
             linux::AT_EMPTY_PATH,
             &mount_attr,
@@ -608,7 +604,7 @@ impl Mount {
         ) {
             // In a user namespace the kernel locks the read-only flag of the host's mount.
             Err(SyscallError::Nix(Errno::EPERM)) => {
-                tracing::debug!(dest = ?container_dest, "read-only flag is locked, keeping it");
+                tracing::debug!("read-only flag is locked, keeping it");
                 Ok(())
             }
             result => Ok(result?),
@@ -799,6 +795,10 @@ impl Mount {
                     rec_attr,
                     mem::size_of::<linux::MountAttr>(),
                 )?;
+            }
+
+            if mount_option_config.clear_rdonly {
+                self.clear_inherited_rdonly(mount_fd)?;
             }
 
             // move_mount
@@ -2155,6 +2155,7 @@ mod tests {
             rec_attr: None,
             propagation_flags: vec![],
             tmpcopyup: false,
+            clear_rdonly: false,
         };
         mounter
             .mount_cgroup_v2(&spec_cgroup_mount, &mount_opts, &mount_option_config)
@@ -2311,7 +2312,10 @@ mod tests {
                 )
                 .context("failed to mount cgroup v2")?;
 
-            let setattr: Vec<_> = helper_syscall(&mounter)
+            let s = helper_syscall(&mounter);
+            let mv = s.get_move_mount_args();
+            assert_eq!(mv.len(), 1, "{option}");
+            let setattr: Vec<_> = s
                 .get_mount_setattr_args()
                 .into_iter()
                 .filter(|a| a.attr_clr & linux::MOUNT_ATTR_RDONLY != 0)
@@ -2321,6 +2325,8 @@ mod tests {
                 assert_eq!(attr.attr_clr, linux::MOUNT_ATTR_RDONLY);
                 assert_eq!(attr.attr_set, 0);
                 assert_eq!(attr.flags, linux::AT_EMPTY_PATH);
+                // The detached mount is changed, not whatever the destination leads to.
+                assert_eq!(attr.dirfd, mv[0].from_dirfd);
             }
         }
 
@@ -2328,9 +2334,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "v2")]
     fn test_clear_inherited_rdonly_errors() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
+        let mount = tempfile::tempfile()?;
         let mounter = Mount::new();
         let s = helper_syscall(&mounter);
 
@@ -2338,13 +2343,13 @@ mod tests {
         s.set_ret_err(ArgName::MountSetattr, || {
             Err(SyscallError::Nix(Errno::EPERM))
         });
-        mounter.clear_inherited_rdonly(tmp.path(), Path::new("/"))?;
+        mounter.clear_inherited_rdonly(mount.as_fd())?;
 
         s.set_ret_err(ArgName::MountSetattr, || {
             Err(SyscallError::Nix(Errno::EINVAL))
         });
         assert!(matches!(
-            mounter.clear_inherited_rdonly(tmp.path(), Path::new("/")),
+            mounter.clear_inherited_rdonly(mount.as_fd()),
             Err(MountError::Syscall(SyscallError::Nix(Errno::EINVAL)))
         ));
 

@@ -65,6 +65,10 @@ pub struct MountOptionConfig {
     /// `tmpcopyup`, an extension from runc and crun: the new tmpfs starts with a copy of what
     /// the directory it is mounted on holds.
     pub tmpcopyup: bool,
+
+    /// Clear the read-only attribute that a bind mount inherits from its source. Only bind
+    /// mounts use it.
+    pub clear_rdonly: bool,
 }
 
 pub fn default_devices() -> Vec<LinuxDevice> {
@@ -257,6 +261,7 @@ pub fn parse_mount(m: &Mount) -> std::result::Result<MountOptionConfig, MountErr
         rec_attr: mount_attr,
         propagation_flags,
         tmpcopyup,
+        clear_rdonly: false,
     })
 }
 
@@ -417,6 +422,7 @@ mod tests {
                 rec_attr: None,
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
@@ -441,6 +447,7 @@ mod tests {
                 rec_attr: None,
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
@@ -473,6 +480,7 @@ mod tests {
                 rec_attr: None,
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
@@ -498,6 +506,7 @@ mod tests {
                 rec_attr: None,
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
@@ -522,6 +531,7 @@ mod tests {
                 rec_attr: None,
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
@@ -549,6 +559,7 @@ mod tests {
                 rec_attr: None,
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
@@ -578,6 +589,7 @@ mod tests {
                 rec_attr: None,
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config,
         );
@@ -646,6 +658,7 @@ mod tests {
                     MsFlags::MS_SLAVE | MsFlags::MS_REC,
                 ],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
@@ -682,6 +695,7 @@ mod tests {
                 rec_attr: Some(MountAttr::all()),
                 propagation_flags: vec![],
                 tmpcopyup: false,
+                clear_rdonly: false,
             },
             mount_option_config
         );
