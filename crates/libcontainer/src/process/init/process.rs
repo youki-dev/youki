@@ -9,6 +9,7 @@ use std::{env, fs, mem};
 use nix::fcntl::{OFlag, open};
 use nix::mount::{MntFlags, MsFlags};
 use nix::sched::CloneFlags;
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 use nix::sys::stat::{Mode, fstat};
 use nix::sys::statfs::statfs;
 use nix::unistd::{self, Gid, Uid, dup2_stderr, dup2_stdin, dup2_stdout, setsid};
@@ -396,6 +397,10 @@ pub fn container_init_process(
         )?;
     }
 
+    // This must run before seccomp is applied, because the profile can deny
+    // rt_sigaction.
+    stop_ignoring_sigpipe();
+
     // Without no new privileges, seccomp is a privileged operation. We have to
     // do this before dropping capabilities. Otherwise, we should do it later,
     // as close to exec as possible.
@@ -538,6 +543,26 @@ pub fn container_init_process(
     // example, the default executor is expected to call `exec` and replace the
     // current process.
     unreachable!("the executor should not return if it is successful.");
+}
+
+/// Replaces the ignored SIGPIPE with a handler that does nothing.
+///
+/// The Rust runtime ignores SIGPIPE, and an ignored signal stays ignored across
+/// execve(2), so the payload would inherit it. A handler is reset to the default
+/// action by execve(2). Until then, writing to a closed pipe still returns EPIPE
+/// and does not kill the init process.
+fn stop_ignoring_sigpipe() {
+    extern "C" fn noop(_: nix::libc::c_int) {}
+
+    let action = SigAction::new(
+        SigHandler::Handler(noop),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    // SAFETY: the handler does nothing, so it is async-signal-safe.
+    if let Err(err) = unsafe { sigaction(Signal::SIGPIPE, &action) } {
+        tracing::warn!(?err, "failed to stop ignoring SIGPIPE");
+    }
 }
 
 fn sysctl(kernel_params: &HashMap<String, String>) -> Result<()> {
