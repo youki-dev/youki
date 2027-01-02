@@ -1978,6 +1978,27 @@ pub fn validate_cgroup_mount_label(spec: &Spec) {
     }
 }
 
+/// On cgroup v2, the path in /proc/self/cgroup must lead to the cgroup of this process in
+/// /sys/fs/cgroup. Without a cgroup namespace it does not if only the container's cgroup is
+/// mounted there.
+pub fn validate_cgroup_path() {
+    let cgroup = match fs::read_to_string("/proc/self/cgroup") {
+        Ok(cgroup) => cgroup,
+        Err(e) => return eprintln!("read /proc/self/cgroup: {e}"),
+    };
+    let Some(path) = cgroup.lines().find_map(|line| line.strip_prefix("0::/")) else {
+        return eprintln!("no cgroup v2 path in /proc/self/cgroup: {cgroup:?}");
+    };
+
+    let procs = Path::new("/sys/fs/cgroup").join(path).join("cgroup.procs");
+    let pid = std::process::id().to_string();
+    match fs::read_to_string(&procs) {
+        Ok(content) if content.lines().any(|line| line == pid) => {}
+        Ok(_) => eprintln!("{procs:?} does not list this process ({pid})"),
+        Err(e) => eprintln!("read {procs:?}: {e}"),
+    }
+}
+
 fn device_rules(spec: &Spec) -> impl Iterator<Item = &oci_spec::runtime::LinuxDeviceCgroup> {
     spec.linux()
         .as_ref()
