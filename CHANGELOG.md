@@ -1,5 +1,55 @@
 # Changelog
 
+## [v0.10.0](https://github.com/youki-dev/youki/compare/v0.9.0...v0.10.0) - 2027-01-02
+
+### 💥 Breaking Changes
+- fix(libcontainer): reject non-absolute process cwd by @Borrow-Checker-Feluda in https://github.com/youki-dev/youki/pull/4054
+- fix(libcontainer): make read-only tmpfs and /dev mounts read-only after rootfs setup by @saku3 in https://github.com/youki-dev/youki/pull/3876
+- add parse capabilities for duration on event command by @mdaffad in https://github.com/youki-dev/youki/pull/3214
+### 💪 Improvements
+- feat(libcontainer): apply the SELinux process label by @ItzExotical in https://github.com/youki-dev/youki/pull/3771
+- Add basic restore implementation by @nayuta723 in https://github.com/youki-dev/youki/pull/3429
+### 🐛 Bug Fixes
+- fix(libcontainer): retry chdir to cwd after user setup on EACCES by @YORROY123 in https://github.com/youki-dev/youki/pull/4020
+- Match runc's exec errors for Docker by @0rierel in https://github.com/youki-dev/youki/pull/4002
+- fix(libcontainer): preserve sync and dirsync on fd-based mounts by @dongxuelian2 in https://github.com/youki-dev/youki/pull/3838
+- fix(libcgroups): decide each requested device access bit separately by @ARMeeru in https://github.com/youki-dev/youki/pull/3988
+- fix(youki): include current span context in JSON logs by @AdvaitVarhade in https://github.com/youki-dev/youki/pull/4039
+- fix(libcontainer): require PATH only when the command needs a lookup by @aayush0325 in https://github.com/youki-dev/youki/pull/4038
+- fix(libcontainer): mask the target of a symlink in maskedPaths by @saku3 in https://github.com/youki-dev/youki/pull/4045
+- fix(libcontainer): don't change host mount propagation by @KevinGuo1007 in https://github.com/youki-dev/youki/pull/4048
+- fix(libcontainer): create the cwd if it does not exist by @YORROY123 in https://github.com/youki-dev/youki/pull/4030
+- fix(libcontainer): reject uid or gid 4294967295 by @nayuta723 in https://github.com/youki-dev/youki/pull/4056
+- fix(libcontainer): preserve dumpability during namespace setup by @KevinGuo1007 in https://github.com/youki-dev/youki/pull/4018
+- fix(libcgroups): fail when a rootless container cannot join an existing cgroup by @mohitmishra786 in https://github.com/youki-dev/youki/pull/4023
+- fix(libcgroups): send IOWeight for the io weight by @yjjnls in https://github.com/youki-dev/youki/pull/3923
+- fix(libcontainer): drop the caller's groups when additionalGids is empty by @ARMeeru in https://github.com/youki-dev/youki/pull/4007
+- fix(libcontainer): validate exec --process file with validate_process by @4LPH7 in https://github.com/youki-dev/youki/pull/4070
+- fix(libcontainer): mount the mask of a directory on the opened fd by @saku3 in https://github.com/youki-dev/youki/pull/4069
+### 🧪 Test improvements and Misc Fixes
+- chore(devcontainer): sync lockfile with configured features by @tuxnode in https://github.com/youki-dev/youki/pull/4010
+- ci: run the rootless contest tests as a non-root user by @nayuta723 in https://github.com/youki-dev/youki/pull/4051
+- ci: build contest once per arch and share it across the e2e jobs by @nayuta723 in https://github.com/youki-dev/youki/pull/4052
+- test: update runc integration tests by @saku3 in https://github.com/youki-dev/youki/pull/3991
+- refactor(libcontainer): resolve the exec SELinux label with the process by @saku3 in https://github.com/youki-dev/youki/pull/4044
+- test(runc): identify pattern entries by bats file by @ARMeeru in https://github.com/youki-dev/youki/pull/4046
+- test(contest): add Wasm executor integration tests by @saku3 in https://github.com/youki-dev/youki/pull/4043
+- test(k8s): dump diagnostics when the kind deployment fails by @nayuta723 in https://github.com/youki-dev/youki/pull/4057
+- fix(libcontainer): convert sysctl names to paths as sysctl.d(5) does by @ma7bor in https://github.com/youki-dev/youki/pull/3980
+- test(contest): document what the empty gids tests rely on by @ARMeeru in https://github.com/youki-dev/youki/pull/4076
+- test(contest): add a WASI guest and cover missing modules and traps by @saku3 in https://github.com/youki-dev/youki/pull/4071
+### Other Changes
+- (auto merged) chore(deps): bump libc from 0.2.191 to 0.2.192 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4033
+- chore(deps): bump tokio from 1.54.2 to 1.55.0 by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4034
+- chore(deps): bump vergen-gitcl from 9.1.0 to 10.1.0 by @nayuta723 in https://github.com/youki-dev/youki/pull/4012
+- chore(deps): bump the wasmtime group across 1 directory with 2 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4053
+- (auto merged) chore(deps): bump the patch group with 2 updates by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4064
+- chore(deps): bump uuid from 1.29.3 to 1.30.0 by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4066
+- chore(deps): bump vergen-gitcl from 10.1.0 to 10.2.1 by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4065
+- (auto merged) chore(deps): bump tokio from 1.55.0 to 1.55.1 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4085
+- (auto merged) chore(deps): bump thiserror from 2.0.24 to 2.0.27 in the patch group by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4092
+- chore(deps): bump flate2 from 1.1.11 to 1.2.0 by @dependabot[bot] in https://github.com/youki-dev/youki/pull/4086
+
 ## [v0.9.0](https://github.com/youki-dev/youki/compare/v0.8.0...v0.9.0) - 2026-12-22
 
 ### 💥 Breaking Changes
