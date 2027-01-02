@@ -1,9 +1,16 @@
 use libcgroups::common::{CgroupManager, get_cgroup_setup};
-use nix::sys::signal::{self};
+use nix::errno::Errno;
+use nix::sys::signal;
+use nix::unistd::Pid;
 
 use super::{Container, ContainerStatus};
 use crate::error::LibcontainerError;
 use crate::signal::Signal;
+
+/// `nix::sys::signal::kill` does not support real-time signals.
+fn send_signal(pid: Pid, signal: i32) -> nix::Result<()> {
+    Errno::result(unsafe { libc::kill(pid.as_raw(), signal) }).map(drop)
+}
 
 impl Container {
     /// Sends the specified signal to the container init process
@@ -65,7 +72,7 @@ impl Container {
 
         tracing::debug!("kill signal {} to {}", signal, pid);
 
-        match signal::kill(pid, signal) {
+        match send_signal(pid, signal) {
             Ok(_) => {}
             Err(nix::errno::Errno::ESRCH) => {
                 // the process does not exist, which is what we want
@@ -78,7 +85,7 @@ impl Container {
 
         // For cgroup V1, a frozon process cannot respond to signals,
         // so we need to thaw it. Only thaw the cgroup for SIGKILL.
-        if self.status() == ContainerStatus::Paused && signal == signal::Signal::SIGKILL {
+        if self.status() == ContainerStatus::Paused && signal == signal::Signal::SIGKILL as i32 {
             match get_cgroup_setup()? {
                 libcgroups::common::CgroupSetup::Legacy
                 | libcgroups::common::CgroupSetup::Hybrid => {
@@ -118,7 +125,7 @@ impl Container {
         pids.iter()
             .try_for_each(|&pid| {
                 tracing::debug!("kill signal {} to {}", signal, pid);
-                let res = signal::kill(pid, signal);
+                let res = send_signal(pid, signal);
                 match res {
                     Err(nix::errno::Errno::ESRCH) => {
                         // the process does not exist, which is what we want

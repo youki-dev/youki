@@ -8,7 +8,8 @@ use test_framework::{Test, TestGroup, TestResult, test_result};
 use crate::tests::lifecycle::{ContainerLifecycle, get_result_from_output};
 use crate::utils::kill_container_with_signal;
 
-const SIGNALS: [&str; 3] = ["TERM", "USR1", "USR2"];
+// 37 is SIGRTMIN+3, the stop signal of systemd images.
+const SIGNALS: [&str; 4] = ["TERM", "USR1", "USR2", "37"];
 const STATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn create_spec(signal: &str) -> anyhow::Result<Spec> {
