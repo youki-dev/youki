@@ -18,6 +18,7 @@ pub struct Validator;
 impl Validator {
     pub fn validate_spec(spec: &Spec, is_rootless: bool) -> Result<(), ErrInvalidSpec> {
         Self::validate_namespace_types(spec)?;
+        Self::validate_spec_for_annotations(spec)?;
         Self::validate_spec_for_uts_namespace(spec)?;
         Self::validate_spec_for_mnt_namespace(spec)?;
         Self::validate_spec_for_sysctl(spec)?;
@@ -37,6 +38,17 @@ impl Validator {
         Self::validate_spec_for_net_devices(spec, is_rootless)?;
         Self::validate_spec_for_new_user_ns(spec, is_rootless)?;
 
+        Ok(())
+    }
+
+    fn validate_spec_for_annotations(spec: &Spec) -> Result<(), ErrInvalidSpec> {
+        // The OCI runtime spec requires annotation keys to not be empty:
+        // https://github.com/opencontainers/runtime-spec/blob/main/config.md#annotations
+        if let Some(annotations) = spec.annotations() {
+            if annotations.keys().any(|key| key.is_empty()) {
+                return Err(ErrInvalidSpec::EmptyAnnotationKey);
+            }
+        }
         Ok(())
     }
 
@@ -598,6 +610,54 @@ mod tests {
             let spec = serde_json::from_value(serde_json::json!({
                 "ociVersion": "1.0.2",
                 "linux": linux
+            }))
+            .unwrap();
+            Validator::validate_spec(&spec, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_reject_empty_annotation_key() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.0.2",
+            "annotations": { "": "value" }
+        }))
+        .unwrap();
+        let error = Validator::validate_spec(&spec, false).unwrap_err();
+        assert!(matches!(error, ErrInvalidSpec::EmptyAnnotationKey));
+    }
+
+    #[test]
+    fn test_reject_empty_annotation_key_among_others() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.0.2",
+            "annotations": { "": "value", "com.example.k": "v" }
+        }))
+        .unwrap();
+        let error = Validator::validate_spec(&spec, false).unwrap_err();
+        assert!(matches!(error, ErrInvalidSpec::EmptyAnnotationKey));
+    }
+
+    #[test]
+    fn test_accept_empty_annotation_value() {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.0.2",
+            "annotations": { "com.example.k": "" }
+        }))
+        .unwrap();
+        Validator::validate_spec(&spec, false).unwrap();
+    }
+
+    #[test]
+    fn test_accept_non_empty_annotation_keys() {
+        for annotations in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({ "key": "value" }),
+        ] {
+            let spec: Spec = serde_json::from_value(serde_json::json!({
+                "ociVersion": "1.0.2",
+                "annotations": annotations
             }))
             .unwrap();
             Validator::validate_spec(&spec, false).unwrap();
