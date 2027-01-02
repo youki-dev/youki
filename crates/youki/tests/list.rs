@@ -223,3 +223,62 @@ fn json_omits_unknown_rootfs_for_legacy_containers() {
         assert!(entries[0].get("rootfs").is_none());
     }
 }
+
+#[test]
+fn unreadable_state_does_not_hide_other_containers() {
+    for broken_state in ["", r#"{"id":"#] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        fs::create_dir(&root).unwrap();
+        for id in ["alpha", "beta", "gamma"] {
+            fixture(&root, id, HashMap::new());
+        }
+        fs::write(root.join("beta/state.json"), broken_state).unwrap();
+
+        for args in [&["--quiet"][..], &["--format", "table"][..]] {
+            let output = list(&root, args);
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let ids: Vec<_> = text
+                .lines()
+                .skip(usize::from(args[0] == "--format"))
+                .map(|line| line.split_whitespace().next().unwrap())
+                .collect();
+            assert_eq!(ids, ["alpha", "gamma"]);
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("load container beta: "), "{stderr}");
+        }
+
+        let output = list(&root, &["--format", "json"]);
+        assert!(output.status.success(), "{output:?}");
+        let entries: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let ids: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["alpha", "gamma"]);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("load container beta: "), "{stderr}");
+    }
+}
+
+#[test]
+fn json_lists_container_with_unreadable_config_without_rootfs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    fs::create_dir(&root).unwrap();
+    for id in ["alpha", "beta"] {
+        fixture(&root, id, HashMap::new());
+    }
+    fs::write(root.join("alpha/youki_config.json"), "").unwrap();
+
+    let output = list(&root, &["--format", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let entries: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["id"], "alpha");
+    assert!(entries[0].get("rootfs").is_none());
+    assert!(entries[1]["rootfs"].is_string());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("config for alpha: "), "{stderr}");
+}

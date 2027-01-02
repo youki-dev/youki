@@ -34,7 +34,15 @@ pub fn list(args: List, root_path: PathBuf) -> Result<()> {
             continue;
         }
 
-        containers.push(Container::load(container_dir)?);
+        // One unreadable container must not hide the others. Like runc, report it and go on.
+        match Container::load(container_dir.clone()) {
+            Ok(container) => containers.push(container),
+            Err(err) => eprintln!(
+                "load container {}: {:#}",
+                container_dir.file_name().unwrap_or_default().display(),
+                anyhow::Error::from(err)
+            ),
+        }
     }
     for container in &containers {
         if args.quiet {
@@ -42,7 +50,10 @@ pub fn list(args: List, root_path: PathBuf) -> Result<()> {
             continue;
         }
         if args.format == "json" {
-            entries.push(ListEntry::load(container)?);
+            match ListEntry::load(container) {
+                Ok(entry) => entries.push(entry),
+                Err(err) => eprintln!("state for {}: {err:#}", container.id()),
+            }
             continue;
         }
         let pid = if let Some(pid) = container.pid() {
@@ -114,7 +125,15 @@ impl<'a> ListEntry<'a> {
             Err(ConfigError::LoadIO { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                 None
             }
-            Err(err) => return Err(err.into()),
+            // Only rootfs comes from this file, so the container can still be listed.
+            Err(err) => {
+                eprintln!(
+                    "config for {}: {:#}",
+                    container.id(),
+                    anyhow::Error::from(err)
+                );
+                None
+            }
         };
         let uid = container.root.metadata()?.uid();
         Ok(Self {
