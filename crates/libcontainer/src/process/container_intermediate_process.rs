@@ -53,9 +53,9 @@ pub fn container_intermediate_process(
     let spec = &args.spec;
     let linux = spec.linux().as_ref().ok_or(MissingSpecError::Linux)?;
     let namespaces = Namespaces::try_from(linux.namespaces().as_ref())?;
-    // the systemd manager uses the real rootless state to treat device rules as
-    // best effort; whether the v2 manager tolerates cgroup permission errors is
-    // a separate decision
+    // the v2 and systemd managers use the real rootless state to treat device
+    // rules as best effort; whether the v2 manager tolerates cgroup permission
+    // errors is a separate decision
     let rootless = rootless_required(command.as_ref()).unwrap_or(false);
     let permission_fallback = cgroup_permission_fallback(
         rootless,
