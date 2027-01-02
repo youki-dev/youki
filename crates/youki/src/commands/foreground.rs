@@ -1,16 +1,17 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
+use libcontainer::signal::{send_signal, wait_signal, waitpid};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::eventfd::{EfdFlags, EventFd};
-use nix::sys::signal::{self, kill};
 use nix::sys::signalfd::SigSet;
 use nix::sys::termios::{self, OutputFlags, Termios};
-use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::sys::wait::WaitPidFlag;
 use nix::unistd::Pid;
 use nix::{libc, unistd};
 
@@ -249,11 +250,8 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
     }
 
     loop {
-        match signal_set
-            .wait()
-            .with_context(|| "failed to call sigwait")?
-        {
-            signal::SIGCHLD => {
+        match wait_signal(&signal_set).with_context(|| "failed to call sigwait")? {
+            libc::SIGCHLD => {
                 // Reap all child until either container init process exits or
                 // no more child to be reaped. Once the container init process
                 // exits we can then return.
@@ -262,11 +260,11 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
                     return Ok(status);
                 }
             }
-            signal::SIGURG => {
+            libc::SIGURG => {
                 // In `runc`, SIGURG is used by go runtime and should not be forwarded to
                 // the container process. Here, we just ignore the signal.
             }
-            signal::SIGWINCH => {
+            libc::SIGWINCH => {
                 if let Some(console) = &console {
                     // Resize failure is not fatal; the container just keeps its old size.
                     let _ = console.resize_to_host().map_err(|err| {
@@ -277,7 +275,7 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
             signal => {
                 tracing::trace!(?signal, "forwarding signal");
                 // There is nothing we can do if we fail to forward the signal.
-                let _ = kill(init_pid, Some(signal)).map_err(|err| {
+                let _ = send_signal(init_pid, signal).map_err(|err| {
                     tracing::warn!(
                         ?err,
                         ?signal,
@@ -290,29 +288,23 @@ pub(crate) fn handle_foreground(init_pid: Pid, foreground_pty_fd: Option<OwnedFd
 }
 
 fn reap_children(init_pid: Pid) -> Result<Option<i32>> {
-    loop {
-        match waitpid(None, Some(WaitPidFlag::WNOHANG))? {
-            WaitStatus::Exited(pid, status) => {
-                if pid.eq(&init_pid) {
-                    return Ok(Some(status));
-                }
+    while let Some((pid, status)) = waitpid(Pid::from_raw(-1), WaitPidFlag::WNOHANG)? {
+        if pid != init_pid {
+            // Some random child process exited, ignoring...
+            continue;
+        }
 
-                // Else, some random child process exited, ignoring...
-            }
-            WaitStatus::Signaled(pid, signal, _) => {
-                if pid.eq(&init_pid) {
-                    return Ok(Some(128 + signal as i32));
-                }
+        if let Some(code) = status.code() {
+            return Ok(Some(code));
+        }
 
-                // Else, some random child process exited, ignoring...
-            }
-            WaitStatus::StillAlive => {
-                // No more child to reap.
-                return Ok(None);
-            }
-            _ => {}
+        if let Some(signal) = status.signal() {
+            return Ok(Some(128 + signal));
         }
     }
+
+    // No more child to reap.
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -320,7 +312,8 @@ mod tests {
     use std::time::Duration;
 
     use nix::sys::signal::Signal::{SIGINT, SIGKILL};
-    use nix::sys::wait;
+    use nix::sys::signal::kill;
+    use nix::sys::wait::{self, WaitStatus};
     use nix::unistd;
 
     use super::*;
@@ -466,19 +459,87 @@ mod tests {
     }
 
     #[test]
+    fn test_foreground_forward_realtime_signal() -> Result<()> {
+        // P0 = test, P1 = mock youki, P2 = mock init. P2 exits with 42 only if
+        // it receives the real-time signal that was queued on P1.
+        let signal = libc::SIGRTMIN() + 3;
+        // SAFETY: the tests run with `--test-threads=1`, so the only other thread is
+        // the test harness waiting for this test, and the child inherits no held lock
+        // (e.g. the allocator's) that it needs.
+        match unsafe { unistd::fork()? } {
+            unistd::ForkResult::Parent { child } => {
+                // Inside P0
+                assert_eq!(wait::waitpid(child, None)?, WaitStatus::Exited(child, 42));
+            }
+            unistd::ForkResult::Child => {
+                // Inside P1. Block the signals before the fork, so that P2
+                // cannot be killed by a signal that arrives early.
+                if SigSet::all().thread_block().is_err() {
+                    std::process::exit(255);
+                }
+                // Stays pending on P1 until handle_foreground reads it. P2 does
+                // not inherit pending signals.
+                if send_signal(unistd::getpid(), signal).is_err() {
+                    std::process::exit(255);
+                }
+                // SAFETY: P1 has only this thread, so no lock is held by another.
+                match unsafe { unistd::fork() } {
+                    Ok(unistd::ForkResult::Parent { child }) => {
+                        std::process::exit(handle_foreground(child, None).unwrap_or(255));
+                    }
+                    Ok(unistd::ForkResult::Child) => {
+                        // Inside P2. Wait only for this signal, so that others
+                        // (e.g. SIGWINCH) cannot end the wait.
+                        let timeout = libc::timespec {
+                            tv_sec: 5,
+                            tv_nsec: 0,
+                        };
+                        // SAFETY: a zeroed `sigset_t` is valid and `sigemptyset`
+                        // initializes it. `set` and `timeout` outlive the calls,
+                        // and `sigtimedwait` accepts a null `info`.
+                        let received = unsafe {
+                            let mut set = std::mem::zeroed();
+                            libc::sigemptyset(&mut set);
+                            libc::sigaddset(&mut set, signal);
+                            libc::sigtimedwait(&set, std::ptr::null_mut(), &timeout)
+                        };
+                        std::process::exit(if received == signal { 42 } else { 1 });
+                    }
+                    Err(_) => std::process::exit(255),
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_reap_children_signal_exit_code() -> Result<()> {
+        assert_signal_exit_code(libc::SIGKILL)
+    }
+
+    #[test]
+    fn test_reap_children_realtime_signal_exit_code() -> Result<()> {
+        assert_signal_exit_code(libc::SIGRTMIN() + 3)
+    }
+
+    fn assert_signal_exit_code(signal: i32) -> Result<()> {
         // Isolate the reaped process from the test harness: P0 runs the test,
-        // P1 calls reap_children, and P2 is terminated by SIGKILL.
+        // P1 calls reap_children, and P2 is terminated by the signal.
+        // SAFETY: the tests run with `--test-threads=1`, so the only other thread is
+        // the test harness waiting for this test, and the child inherits no held lock
+        // (e.g. the allocator's) that it needs.
         match unsafe { unistd::fork()? } {
             unistd::ForkResult::Parent { child } => {
                 assert_eq!(
                     wait::waitpid(child, None)?,
-                    WaitStatus::Exited(child, 128 + SIGKILL as i32)
+                    WaitStatus::Exited(child, 128 + signal)
                 );
             }
+            // SAFETY: P1 has only this thread, so no lock is held by another.
             unistd::ForkResult::Child => match unsafe { unistd::fork() } {
                 Ok(unistd::ForkResult::Parent { child }) => {
-                    if kill(child, SIGKILL).is_err() {
+                    if send_signal(child, signal).is_err() {
                         std::process::exit(255);
                     }
 
@@ -494,6 +555,10 @@ mod tests {
                     }
                 }
                 Ok(unistd::ForkResult::Child) => {
+                    // The test runner may have left the signal blocked.
+                    if SigSet::all().thread_unblock().is_err() {
+                        std::process::exit(255);
+                    }
                     std::thread::sleep(Duration::from_secs(30));
                     std::process::exit(0);
                 }

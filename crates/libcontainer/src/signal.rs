@@ -1,8 +1,13 @@
-//! Returns *nix signal enum value from passed string
+//! Signal parsing, and signal and wait calls that support real-time signals
 
 use std::convert::TryFrom;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 
-use nix::sys::signal::Signal as NixSignal;
+use nix::errno::Errno;
+use nix::sys::signal::{SigSet, Signal as NixSignal};
+use nix::sys::wait::WaitPidFlag;
+use nix::unistd::Pid;
 
 /// POSIX Signal
 #[derive(Debug)]
@@ -76,6 +81,48 @@ impl From<NixSignal> for Signal {
 impl Signal {
     pub(crate) fn into_raw(self) -> NixSignal {
         self.0
+    }
+}
+
+/// Waits for a signal in `signal_set` and returns its number.
+///
+/// Unlike `SigSet::wait`, this supports real-time signals.
+pub fn wait_signal(signal_set: &SigSet) -> nix::Result<i32> {
+    let mut signal = 0;
+    // SAFETY: both pointers come from live references, `SigSet` always holds an
+    // initialized `sigset_t`, and `sigwait` does not keep either pointer.
+    let ret = unsafe { libc::sigwait(signal_set.as_ref(), &mut signal) };
+    // On failure, glibc returns the error number, and musl returns -1 and sets errno.
+    match ret {
+        0 => Ok(signal),
+        -1 => Err(Errno::last()),
+        err => Err(Errno::from_raw(err)),
+    }
+}
+
+/// Sends the signal with number `signal` to `pid`.
+///
+/// Unlike `nix::sys::signal::kill`, this supports real-time signals.
+pub fn send_signal(pid: Pid, signal: i32) -> nix::Result<()> {
+    // SAFETY: `kill` takes no pointers, and the kernel rejects an invalid pid or
+    // signal number with an error.
+    let ret = unsafe { libc::kill(pid.as_raw(), signal) };
+    Errno::result(ret).map(drop)
+}
+
+/// Waits for a child process to change state. Returns `None` if `WNOHANG` is set
+/// and no child has changed state.
+///
+/// Unlike `nix::sys::wait::waitpid`, which reaps a child killed by a real-time
+/// signal but returns `EINVAL`, this returns the status of such a child.
+pub fn waitpid(pid: Pid, flags: WaitPidFlag) -> nix::Result<Option<(Pid, ExitStatus)>> {
+    let mut status = 0;
+    // SAFETY: `status` is a live, writable `c_int`, and `waitpid` does not keep
+    // the pointer.
+    let ret = unsafe { libc::waitpid(pid.as_raw(), &mut status, flags.bits()) };
+    match Errno::result(ret)? {
+        0 => Ok(None),
+        pid => Ok(Some((Pid::from_raw(pid), ExitStatus::from_raw(status)))),
     }
 }
 
