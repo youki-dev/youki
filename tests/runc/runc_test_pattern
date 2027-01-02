@@ -162,8 +162,8 @@ host-mntns.bats: runc run [host mount ns + hooks]
 [skip]idmap.bats: idmap mount (idmap flag, implied mapping, userns join) [userns]
 [skip]ioprio.bats: ioprio_set is applied to process group
 [skip]kill.bats: kill detached busybox
-[skip]kill.bats: kill KILL [host pidns]
-[skip]kill.bats: kill KILL [host pidns + init gone]
+kill.bats: kill KILL [host pidns]
+kill.bats: kill KILL [host pidns + init gone]
 kill.bats: kill KILL [shared pidns]
 list.bats: list
 [skip]list.bats: list with non-existent root fails
