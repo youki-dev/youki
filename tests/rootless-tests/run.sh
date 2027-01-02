@@ -46,13 +46,3 @@ test $(cat $CGROUP_PATH | wc -l) -eq 2
 
 podman kill exec-test
 podman rm --force --ignore exec-test
-
-# With --cgroups=split podman runs the container in a sub-cgroup of its own cgroup and
-# does not pass --systemd-cgroup, so the runtime uses the cgroup v2 fs manager. systemd-run
-# gives podman a delegated cgroup, through the user session bus in XDG_RUNTIME_DIR.
-rand=$(head -c 10 /dev/random | base64)
-
-log=$(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
-    systemd-run --user --wait --pipe --quiet -p Delegate=yes \
-    podman run --rm --cgroups=split --runtime $runtime busybox echo "$rand")
-echo $log | grep $rand

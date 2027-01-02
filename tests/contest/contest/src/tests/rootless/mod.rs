@@ -1,21 +1,25 @@
 // Run with `contest run --rootless` as a non-root user.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use nix::libc;
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, User, fork, getegid, geteuid};
 use oci_spec::runtime::{
-    Linux, LinuxIdMapping, LinuxIdMappingBuilder, LinuxNamespace, LinuxNamespaceType,
-    LinuxTimeOffset, ProcessBuilder, Spec,
+    Linux, LinuxDeviceCgroupBuilder, LinuxIdMapping, LinuxIdMappingBuilder, LinuxNamespace,
+    LinuxNamespaceType, LinuxResourcesBuilder, LinuxTimeOffset, ProcessBuilder, Spec,
 };
 use test_framework::{Test, TestGroup, TestResult, test_result};
 
-use crate::utils::test_utils::{CreateOptions, check_container_created};
-use crate::utils::{is_cgroup_v2, is_runtime_runc, test_inside_container, test_outside_container};
+use crate::utils::test_utils::{ContainerData, CreateOptions, check_container_created};
+use crate::utils::{
+    delete_container_with_force, generate_uuid, get_runtime_path, get_state, is_cgroup_v2,
+    is_runtime_runc, prepare_bundle, set_config, test_inside_container, test_outside_container,
+};
 
 // Asks the kernel instead of reading sysctls. The limit can come from
 // kernel.unprivileged_userns_clone, from user.max_user_namespaces of this or any ancestor
@@ -188,6 +192,106 @@ fn time_offsets_with_subordinate_root_gid() -> TestResult {
     test_outside_container(&spec, &|data| check_container_created(&data).into())
 }
 
+// Returns the cgroup that `systemd-run --user --scope` gives a scope named `unit`. A
+// throwaway scope shows where the user's systemd instance puts such scopes.
+fn user_scope_cgroup(unit: &str) -> Result<PathBuf> {
+    let output = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "cat", "/proc/self/cgroup"])
+        .output()
+        .context("failed to run systemd-run")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let cgroups = String::from_utf8_lossy(&output.stdout);
+    let scope = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .context("no cgroup v2 entry in /proc/self/cgroup")?;
+    let slice = Path::new(scope)
+        .parent()
+        .context("the scope has no parent cgroup")?;
+    Ok(slice.join(unit))
+}
+
+// An absolute cgroupsPath selects the cgroupfs manager, for a rootless container too, and
+// rootless podman passes one with --cgroups=split. A rootless runtime is not permitted to
+// load the device filter, which must not fail the container.
+fn cgroups_path_in_delegated_cgroup() -> TestResult {
+    if let Some(reason) = missing_prerequisite() {
+        return TestResult::Skipped(reason.to_string());
+    }
+    if !is_cgroup_v2() {
+        return TestResult::Skipped("needs cgroup v2".to_string());
+    }
+    // A process may only move itself into a cgroup below one that is delegated to its user,
+    // and only from within that cgroup. So the runtime starts in a delegated scope of the
+    // user's systemd instance, and the container's cgroup is below that scope.
+    //
+    // The scope itself must hold no process, or the cgroups below it cannot be entered once
+    // the runtime enables controllers for them. Podman moves itself to a sub-cgroup of its
+    // unit before it starts the runtime, and the shell does the same here. Writing 0 moves
+    // the writer; systemd-run can expand `$$` before the shell sees it.
+    const ENTER_SUBGROUP: &str = r#"cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup) &&
+        mkdir "$cg/supervisor" && echo 0 > "$cg/supervisor/cgroup.procs" && exec "$@""#;
+    let unit = format!("contest-{}.scope", generate_uuid());
+    let scope = match user_scope_cgroup(&unit) {
+        Ok(scope) => scope,
+        Err(err) => return TestResult::Skipped(format!("cannot start a user scope: {err:#}")),
+    };
+
+    let mut spec = Spec::rootless(geteuid().as_raw(), getegid().as_raw());
+    let linux = spec.linux_mut().as_mut().unwrap();
+    linux.set_cgroups_path(Some(scope.join("container")));
+    // the rootless spec has no resources, and without them the runtime applies no device rules
+    let deny_all = test_result!(
+        LinuxDeviceCgroupBuilder::default()
+            .allow(false)
+            .access("rwm")
+            .build()
+            .context("failed to build device rule")
+    );
+    linux.set_resources(Some(test_result!(
+        LinuxResourcesBuilder::default()
+            .devices(vec![deny_all])
+            .build()
+            .context("failed to build resources")
+    )));
+
+    let id = generate_uuid().to_string();
+    let bundle = test_result!(prepare_bundle());
+    test_result!(set_config(&bundle, &spec));
+
+    let create_result = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--property=Delegate=yes"])
+        .args(["--unit", &unit])
+        .args(["sh", "-c", ENTER_SUBGROUP, "sh"])
+        .arg(get_runtime_path())
+        .arg("--root")
+        .arg(bundle.path().join("runtime"))
+        .arg("create")
+        .arg(&id)
+        .arg("--bundle")
+        .arg(bundle.path().join("bundle"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| child.wait());
+    let (out, err) = test_result!(get_state(&id, &bundle));
+    let data = ContainerData {
+        id: id.clone(),
+        state: serde_json::from_str(&out).ok(),
+        state_err: err,
+        create_result,
+        bundle: bundle.path().to_path_buf(),
+    };
+    let result = check_container_created(&data);
+
+    if let Ok(mut delete) = delete_container_with_force(&id, &bundle) {
+        let _ = delete.wait();
+    }
+    result.into()
+}
+
 pub fn get_rootless_test() -> TestGroup {
     let mut test_group = TestGroup::new("rootless");
     test_group.set_rootless();
@@ -200,10 +304,15 @@ pub fn get_rootless_test() -> TestGroup {
         "time_offsets_with_subordinate_root_gid",
         Box::new(time_offsets_with_subordinate_root_gid),
     );
+    let delegated_cgroup = Test::new(
+        "cgroups_path_in_delegated_cgroup",
+        Box::new(cgroups_path_in_delegated_cgroup),
+    );
     test_group.add(vec![
         Box::new(test),
         Box::new(namespace_access),
         Box::new(subordinate_root_gid),
+        Box::new(delegated_cgroup),
     ]);
     test_group
 }
