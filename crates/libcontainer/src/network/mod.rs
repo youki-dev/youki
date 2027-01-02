@@ -1,7 +1,7 @@
 pub mod address;
 pub mod cidr;
 mod client;
-mod fake;
+pub(crate) mod fake;
 pub mod link;
 pub mod network_device;
 mod traits;

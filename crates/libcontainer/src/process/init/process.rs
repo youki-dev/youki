@@ -29,7 +29,7 @@ use crate::namespaces::Namespaces;
 use crate::network::address::AddressClient;
 use crate::network::link::LinkClient;
 use crate::network::network_device::{resolve_device_name, setup_addresses_in_network_namespace};
-use crate::network::wrapper::create_network_client;
+use crate::network::wrapper::{ClientWrapper, create_network_client};
 use crate::process::args::{ContainerArgs, ContainerType};
 use crate::process::{channel, memory_policy};
 use crate::rootfs::device::{open_device_fd, verify_dev_null};
@@ -79,6 +79,10 @@ pub fn container_init_process(
     }
 
     apply_rest_namespaces(&ctx.ns, ctx.spec, ctx.syscall.as_ref())?;
+
+    if matches!(args.container_type, ContainerType::InitContainer) {
+        setup_loopback(&ctx.ns, create_network_client())?;
+    }
 
     if let Some(true) = ctx.process.no_new_privileges() {
         prctl::set_no_new_privileges(true).map_err(|errno| {
@@ -1109,6 +1113,30 @@ fn sync_seccomp(
     Ok(())
 }
 
+// A new network namespace starts with `lo` down, so bring it up as runc and crun
+// do. A namespace joined by path is left as it is.
+fn setup_loopback(namespaces: &Namespaces, client: ClientWrapper) -> Result<()> {
+    match namespaces.get(LinuxNamespaceType::Network)? {
+        Some(namespace) if namespace.path().is_none() => {}
+        _ => return Ok(()),
+    }
+
+    let mut link_client = LinkClient::new(client).map_err(|err| {
+        tracing::error!(?err, "failed to create link client");
+        err
+    })?;
+    let loopback = link_client.get_by_name("lo").map_err(|err| {
+        tracing::error!(?err, "failed to get the loopback device");
+        err
+    })?;
+    link_client.set_up(loopback.header.index).map_err(|err| {
+        tracing::error!(?err, "failed to bring up the loopback device");
+        err
+    })?;
+
+    Ok(())
+}
+
 fn configure_container_network_devices(
     net_device: &HashMap<String, LinuxNetDevice>,
     main_sender: &mut channel::MainSender,
@@ -1231,6 +1259,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use anyhow::Result;
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::link::LinkMessage;
     #[cfg(feature = "libseccomp")]
     use nix::unistd;
     use nix::unistd::{Uid, User as NixUser};
@@ -1239,6 +1269,7 @@ mod tests {
     use serial_test::serial;
 
     use super::*;
+    use crate::network::fake::FakeNetlinkClient;
     use crate::syscall::syscall::create_syscall;
     use crate::syscall::test::{ArgName, IoPriorityArgs, MountArgs, TestHelperSyscall};
 
@@ -1843,5 +1874,41 @@ mod tests {
 
         set_home_from_path(&mut envs, &invalid_path);
         assert_eq!(envs.get("HOME"), None);
+    }
+
+    fn network_namespace(path: Option<&str>) -> Result<Namespaces> {
+        let mut builder = LinuxNamespaceBuilder::default().typ(LinuxNamespaceType::Network);
+        if let Some(path) = path {
+            builder = builder.path(path);
+        }
+        Ok(Namespaces::try_from(Some(&vec![builder.build()?]))?)
+    }
+
+    fn loopback_client(responses: usize) -> ClientWrapper {
+        let mut link = LinkMessage::default();
+        link.header.index = 1;
+        let mut client = FakeNetlinkClient::new();
+        client.set_expected_responses(vec![RouteNetlinkMessage::NewLink(link); responses]);
+        ClientWrapper::Fake(client)
+    }
+
+    #[test]
+    fn test_setup_loopback_in_new_network_namespace() -> Result<()> {
+        let namespaces = network_namespace(None)?;
+
+        // one response for the lookup of `lo`, one for setting it up
+        setup_loopback(&namespaces, loopback_client(2))?;
+        // the fake client fails once it runs out of responses
+        assert!(setup_loopback(&namespaces, loopback_client(1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_setup_loopback_leaves_other_namespaces_alone() -> Result<()> {
+        // joined by path, or no network namespace at all: no netlink request
+        let joined = network_namespace(Some("/proc/self/ns/net"))?;
+        setup_loopback(&joined, loopback_client(0))?;
+        setup_loopback(&Namespaces::try_from(None)?, loopback_client(0))?;
+        Ok(())
     }
 }
