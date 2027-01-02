@@ -6,10 +6,10 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::{env, fs, mem};
 
-use nix::fcntl::{OFlag, open};
+use nix::fcntl::{AT_FDCWD, OFlag, open};
 use nix::mount::{MntFlags, MsFlags};
 use nix::sched::CloneFlags;
-use nix::sys::stat::{Mode, fstat, stat};
+use nix::sys::stat::{Mode, fstat};
 use nix::sys::statfs::statfs;
 use nix::unistd::{self, Gid, Uid, dup2_stderr, dup2_stdin, dup2_stdout, setsid};
 use oci_spec::runtime::{
@@ -599,10 +599,22 @@ fn readonly_path(path: &Path, syscall: &dyn Syscall) -> Result<()> {
     Ok(())
 }
 
-// Whether the fd refers to the root directory of this process.
+// Whether the fd refers to the root directory of this process, on the mount of the root.
+// The mount ID is compared too, because the root directory can also be visible through
+// another mount, where it is not the root of that mount.
 fn is_root_dir(fd: &OwnedFd) -> nix::Result<bool> {
-    let (fd, root) = (fstat(fd)?, stat("/")?);
-    Ok((fd.st_dev, fd.st_ino) == (root.st_dev, root.st_ino))
+    const MASK: libc::c_uint = libc::STATX_INO | libc::STATX_MNT_ID;
+    let fd = linux::statx(fd.as_fd(), c"", libc::AT_EMPTY_PATH, MASK)?;
+    let root = linux::statx(AT_FDCWD, c"/", 0, MASK)?;
+    let id = |st: &libc::statx| {
+        (
+            st.stx_mnt_id,
+            st.stx_dev_major,
+            st.stx_dev_minor,
+            st.stx_ino,
+        )
+    };
+    Ok(id(&fd) == id(&root))
 }
 
 // Makes the mount that the fd refers to read-only, but not the mounts below it.

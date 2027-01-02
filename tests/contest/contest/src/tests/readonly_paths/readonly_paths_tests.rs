@@ -1,12 +1,15 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use nix::sys::stat::SFlag;
-use oci_spec::runtime::{LinuxBuilder, ProcessBuilder, Spec, SpecBuilder};
-use test_framework::{Test, TestGroup, TestResult};
+use oci_spec::runtime::{
+    LinuxBuilder, Mount, MountBuilder, ProcessBuilder, RootBuilder, Spec, SpecBuilder,
+    get_default_mounts,
+};
+use test_framework::{Test, TestGroup, TestResult, test_result};
 
-use crate::utils::test_inside_container;
 use crate::utils::test_utils::CreateOptions;
+use crate::utils::{get_runtimetest_path, test_inside_container};
 
 fn get_spec(readonly_paths: Vec<String>) -> Spec {
     SpecBuilder::default()
@@ -241,6 +244,93 @@ fn check_readonly_device_nodes() -> TestResult {
     TestResult::Passed
 }
 
+fn bind_mount(source: &Path, destination: &str) -> anyhow::Result<Mount> {
+    Ok(MountBuilder::default()
+        .destination(destination)
+        .typ("bind")
+        .source(source.canonicalize()?)
+        .options(vec!["bind".to_string()])
+        .build()?)
+}
+
+fn get_mounts_spec(readonly_path: &str, extra_mounts: Vec<Mount>) -> anyhow::Result<Spec> {
+    const RUNTIMETEST: &str = "/runtimetest";
+
+    let mut mounts = get_default_mounts();
+    // youki also sets noexec on a readonly path, so when that is the root, runtimetest has to be
+    // on a mount of its own.
+    mounts.push(bind_mount(get_runtimetest_path(), RUNTIMETEST)?);
+    mounts.extend(extra_mounts);
+
+    Ok(SpecBuilder::default()
+        // The root is read-only by default, which would hide a path that is left writable.
+        .root(RootBuilder::default().readonly(false).build()?)
+        .mounts(mounts)
+        .linux(
+            LinuxBuilder::default()
+                .readonly_paths(vec![readonly_path.to_string()])
+                .build()?,
+        )
+        .process(
+            ProcessBuilder::default()
+                .args(vec![
+                    RUNTIMETEST.to_string(),
+                    "readonly_paths_mounts".to_string(),
+                ])
+                .build()?,
+        )
+        .build()?)
+}
+
+// The root itself has to become read-only, as a mount on top of it is not seen by the container
+// process. The mounts below it stay writable.
+fn check_readonly_root() -> TestResult {
+    const ROOT_LINK: &str = "root_link";
+
+    for path in ["/".to_string(), format!("/{ROOT_LINK}")] {
+        let spec = test_result!(get_mounts_spec(&path, vec![]));
+        let res = test_inside_container(&spec, &CreateOptions::default(), &|rootfs| {
+            std::os::unix::fs::symlink("/", rootfs.join(ROOT_LINK))?;
+            Ok(())
+        });
+        if let TestResult::Failed(err) = res {
+            return TestResult::Failed(anyhow!("readonly path {path}: {err}"));
+        }
+    }
+    TestResult::Passed
+}
+
+// Only the mount of the readonly path becomes read-only, not a mount below it.
+fn check_readonly_child_mount() -> TestResult {
+    let child = test_result!(
+        MountBuilder::default()
+            .destination("/readonly_dir/child")
+            .typ("tmpfs")
+            .source("tmpfs")
+            .build()
+            .context("failed to build the child mount")
+    );
+    let spec = test_result!(get_mounts_spec("/readonly_dir", vec![child]));
+    test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
+}
+
+// The rootfs can also be visible at another path, where it is the same directory as the root but
+// not the root of a mount.
+fn check_readonly_rootfs_alias() -> TestResult {
+    let spec = test_result!(get_mounts_spec("/alias/rootfs", vec![]));
+    test_inside_container(&spec, &CreateOptions::default(), &|rootfs| {
+        // The path of the bundle is only known here, so add the mount to its config.json.
+        let bundle = rootfs.parent().unwrap();
+        let config = bundle.join("config.json");
+        let mut spec = Spec::load(&config)?;
+        let mut mounts = spec.mounts().clone().unwrap_or_default();
+        mounts.push(bind_mount(bundle, "/alias")?);
+        spec.set_mounts(Some(mounts));
+        spec.save(&config)?;
+        Ok(())
+    })
+}
+
 pub fn get_ro_paths_test() -> TestGroup {
     let ro_paths = Test::new("readonly_paths", Box::new(check_readonly_paths));
     let ro_rel_paths = Test::new("readonly_rel_paths", Box::new(check_readonly_rel_path));
@@ -249,12 +339,21 @@ pub fn get_ro_paths_test() -> TestGroup {
         "readonly_device_nodes",
         Box::new(check_readonly_device_nodes),
     );
+    let ro_root = Test::new("readonly_root", Box::new(check_readonly_root));
+    let ro_child_mount = Test::new("readonly_child_mount", Box::new(check_readonly_child_mount));
+    let ro_rootfs_alias = Test::new(
+        "readonly_rootfs_alias",
+        Box::new(check_readonly_rootfs_alias),
+    );
     let mut tg = TestGroup::new("readonly_paths");
     tg.add(vec![
         Box::new(ro_paths),
         Box::new(ro_rel_paths),
         Box::new(ro_symlinks),
         Box::new(ro_device_nodes),
+        Box::new(ro_root),
+        Box::new(ro_child_mount),
+        Box::new(ro_rootfs_alias),
     ]);
     tg
 }

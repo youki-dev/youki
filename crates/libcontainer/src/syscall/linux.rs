@@ -1,6 +1,7 @@
 //! Implements Command trait for Linux systems
 use std::any::Any;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
+use std::mem::MaybeUninit;
 use std::os::fd::{BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
@@ -998,6 +999,30 @@ impl Syscall for LinuxSyscall {
             .map(|_| ())
             .map_err(|e| e.into())
     }
+}
+
+/// Calls statx(2), which nix does not wrap. Like fstat, it is called directly and is not part of
+/// the [`Syscall`] trait, as the tests do not need to mock it.
+pub(crate) fn statx(
+    dirfd: BorrowedFd<'_>,
+    path: &CStr,
+    flags: libc::c_int,
+    mask: libc::c_uint,
+) -> nix::Result<libc::statx> {
+    let mut buf = MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: path is NUL-terminated and buf is large enough for a struct statx.
+    let ret = unsafe {
+        libc::statx(
+            dirfd.as_raw_fd(),
+            path.as_ptr(),
+            flags,
+            mask,
+            buf.as_mut_ptr(),
+        )
+    };
+    nix::errno::Errno::result(ret)?;
+    // SAFETY: statx is plain data, zeroed above and filled in by the kernel.
+    Ok(unsafe { buf.assume_init() })
 }
 
 #[cfg(test)]
