@@ -6,6 +6,24 @@ ROOT=$(git rev-parse --show-toplevel)
 RUNC_DIR="${ROOT}/tests/runc/src/github.com/opencontainers/runc"
 PATTERN_FILE="${ROOT}/${2:-tests/runc/runc_test_pattern}"
 TEST_TIMEOUT=${RUNC_TEST_TIMEOUT:-60s}
+# Optional directory for the results, which runc_test_report.sh reads.
+RESULTS_DIR=${RUNC_TEST_RESULTS:-}
+
+# Start the results before anything can fail, so that none are left over from an
+# earlier run. Make the path absolute: the script changes directory below.
+if [[ -n $RESULTS_DIR ]]; then
+  mkdir -p -- "$RESULTS_DIR"
+  RESULTS_DIR=$(realpath -- "$RESULTS_DIR")
+  : >"$RESULTS_DIR/results.tsv"
+  cp -- "$PATTERN_FILE" "$RESULTS_DIR/pattern"
+  # Run from the copy, so that the results always fit it.
+  PATTERN_FILE=$RESULTS_DIR/pattern
+fi
+
+# record <pass|fail|self-skip> <entry>
+record() {
+  [[ -z $RESULTS_DIR ]] || printf '%s\t%s\n' "$1" "${2%% # *}" >>"$RESULTS_DIR/results.tsv"
+}
 
 # The value is passed through script's shell command, so accept durations only.
 if [[ ! $TEST_TIMEOUT =~ ^[0-9]+([.][0-9]+)?[smhd]?$ ]] ||
@@ -54,6 +72,7 @@ for entry in "${ENTRIES[@]}"; do
   if [[ ! $entry =~ ^([A-Za-z0-9_.-]+\.bats):\ (.+)$ ]]; then
     echo "FAIL: $entry (expected \"<file>.bats: <test name>\")" >&2
     failed=$((failed + 1))
+    record fail "$entry"
     continue
   fi
   file=${BASH_REMATCH[1]}
@@ -77,9 +96,15 @@ for entry in "${ENTRIES[@]}"; do
   if [[ $plan != 1..1 ]]; then
     echo "FAIL: $entry (expected exactly one test, bats planned ${plan:-none}, exit status $status)" >&2
     failed=$((failed + 1))
+    record fail "$entry"
   elif ((status != 0)); then
     echo "FAIL: $entry (exit status $status)" >&2
     failed=$((failed + 1))
+    record fail "$entry"
+  elif [[ -n $RESULTS_DIR ]] && grep -a -q -E $'^ok 1 .* # skip( |\r?$)' "$log"; then
+    record self-skip "$entry"
+  else
+    record pass "$entry"
   fi
 done
 
