@@ -6,8 +6,8 @@ use oci_spec::runtime::{
     LinuxBuilder, LinuxMemoryPolicyBuilder, MemoryPolicyFlagType, MemoryPolicyModeType,
     ProcessBuilder, Spec, SpecBuilder,
 };
-use serde_json::json;
-use test_framework::{ConditionalTest, Test, TestGroup, TestResult};
+use serde_json::{Value, json};
+use test_framework::{ConditionalTest, Test, TestGroup, TestResult, test_result};
 
 use crate::utils::test_inside_container;
 use crate::utils::test_utils::CreateOptions;
@@ -97,138 +97,102 @@ fn default_with_missing_nodes_ok() -> TestResult {
     test_inside_container(&spec, &CreateOptions::default(), &|_| Ok(()))
 }
 
-fn invalid_mode_string() -> TestResult {
-    let spec = match spec_with_runtimetest("memory_policy", None) {
-        Ok(s) => s,
-        Err(e) => return TestResult::Failed(e),
-    };
+/// Creates a container with `memory_policy` and checks that the runtime rejects it
+/// with one of `expected_errors`.
+///
+/// The policy is written to the bundle's config.json as raw JSON, because the spec
+/// types cannot represent an unknown mode or flag, or a missing mode.
+fn expect_create_error(memory_policy: Value, expected_errors: &[&str]) -> TestResult {
+    let spec = test_result!(spec_with_runtimetest("memory_policy", None));
 
-    let res = test_inside_container(&spec, &CreateOptions::default(), &|bundle| {
-        let cfg_path = bundle.join("config.json");
-        let mut v: serde_json::Value =
+    let res = test_inside_container(&spec, &CreateOptions::default(), &|rootfs| {
+        let cfg_path = rootfs.join("../config.json");
+        let mut v: Value =
             serde_json::from_str(&fs::read_to_string(&cfg_path)?).context("parse config.json")?;
-        v["linux"]["memoryPolicy"] = json!({
-            "mode": "INTERLEAVE",
-            "nodes": "0"
-        });
+        v["linux"]["memoryPolicy"] = memory_policy.clone();
         fs::write(&cfg_path, serde_json::to_vec_pretty(&v)?)?;
         Ok(())
     });
+
     match res {
-        TestResult::Failed(_) => TestResult::Passed,
+        // Any other failure, e.g. in the setup above or ENOSYS from a kernel without
+        // NUMA support, does not show that the runtime rejected the policy.
+        TestResult::Failed(e) => {
+            let err = format!("{e:?}");
+            if expected_errors
+                .iter()
+                .any(|expected| err.contains(expected))
+            {
+                TestResult::Passed
+            } else {
+                TestResult::Failed(anyhow!(
+                    "expected one of {expected_errors:?}, but got: {err}"
+                ))
+            }
+        }
         TestResult::Passed => TestResult::Failed(anyhow!(
-            "expected error for invalid memory policy mode, found none"
+            "expected an error for memory policy {memory_policy}, found none"
         )),
         TestResult::Skipped(reason) => TestResult::Skipped(reason),
     }
+}
+
+// In the tests below, the first expected error is from youki and the second from runc.
+
+fn invalid_mode_string() -> TestResult {
+    expect_create_error(
+        json!({
+            "mode": "INTERLEAVE",
+            "nodes": "0"
+        }),
+        &["unknown variant `INTERLEAVE`", "invalid memory policy mode"],
+    )
 }
 
 fn invalid_flag_string() -> TestResult {
-    let spec = match spec_with_runtimetest("memory_policy", None) {
-        Ok(s) => s,
-        Err(e) => return TestResult::Failed(e),
-    };
-
-    let res = test_inside_container(&spec, &CreateOptions::default(), &|bundle| {
-        let cfg_path = bundle.join("config.json");
-        let mut v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path)?).context("parse config.json")?;
-        v["linux"]["memoryPolicy"] = json!({
+    expect_create_error(
+        json!({
             "mode": "MPOL_PREFERRED",
             "nodes": "0",
             "flags": ["MPOL_F_RELATIVE_NODES", "badflag"]
-        });
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&v)?)?;
-        Ok(())
-    });
-
-    match res {
-        TestResult::Failed(_) => TestResult::Passed,
-        TestResult::Passed => TestResult::Failed(anyhow!(
-            "expected error for invalid memory policy flag, found none"
-        )),
-        TestResult::Skipped(reason) => TestResult::Skipped(reason),
-    }
+        }),
+        &["unknown variant `badflag`", "invalid memory policy flag"],
+    )
 }
 
 fn missing_mode_but_nodes_present() -> TestResult {
-    let spec = match spec_with_runtimetest("memory_policy", None) {
-        Ok(s) => s,
-        Err(e) => return TestResult::Failed(e),
-    };
-
-    let res = test_inside_container(&spec, &CreateOptions::default(), &|bundle| {
-        let cfg_path = bundle.join("config.json");
-        let mut v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path)?).context("parse config.json")?;
-        v["linux"]["memoryPolicy"] = json!({ "nodes": "0-7" });
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&v)?)?;
-        Ok(())
-    });
-
-    match res {
-        TestResult::Failed(_) => TestResult::Passed,
-        TestResult::Passed => {
-            TestResult::Failed(anyhow!("expected error for missing mode, found none"))
-        }
-        TestResult::Skipped(reason) => TestResult::Skipped(reason),
-    }
+    expect_create_error(
+        json!({ "nodes": "0-7" }),
+        &["missing field `mode`", "invalid memory policy mode"],
+    )
 }
 
 fn syscall_invalid_arguments() -> TestResult {
-    let spec = match spec_with_runtimetest("memory_policy", None) {
-        Ok(s) => s,
-        Err(e) => return TestResult::Failed(e),
-    };
-
-    let res = test_inside_container(&spec, &CreateOptions::default(), &|bundle| {
-        let cfg_path = bundle.join("config.json");
-        let mut v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path)?).context("parse config.json")?;
-        v["linux"]["memoryPolicy"] = json!({
+    expect_create_error(
+        json!({
             "mode": "MPOL_DEFAULT",
             "nodes": "0-7",
             "flags": ["MPOL_F_NUMA_BALANCING", "MPOL_F_STATIC_NODES", "MPOL_F_RELATIVE_NODES"]
-        });
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&v)?)?;
-        Ok(())
-    });
-
-    match res {
-        TestResult::Failed(_) => TestResult::Passed,
-        TestResult::Passed => TestResult::Failed(anyhow!(
-            "expected error for invalid set_mempolicy args, found none"
-        )),
-        TestResult::Skipped(reason) => TestResult::Skipped(reason),
-    }
+        }),
+        &[
+            "MPOL_F_NUMA_BALANCING can only be used with MPOL_BIND",
+            "memory policy mode requires 0 nodes but got 8",
+        ],
+    )
 }
 
 fn bind_way_too_large_node_number() -> TestResult {
-    let spec = match spec_with_runtimetest("memory_policy", None) {
-        Ok(s) => s,
-        Err(e) => return TestResult::Failed(e),
-    };
-
-    let res = test_inside_container(&spec, &CreateOptions::default(), &|bundle| {
-        let cfg_path = bundle.join("config.json");
-        let mut v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cfg_path)?).context("parse config.json")?;
-        v["linux"]["memoryPolicy"] = json!({
+    expect_create_error(
+        json!({
             "mode": "MPOL_BIND",
             "nodes": "0-9876543210",
             "flags": []
-        });
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&v)?)?;
-        Ok(())
-    });
-
-    match res {
-        TestResult::Failed(_) => TestResult::Passed,
-        TestResult::Passed => TestResult::Failed(anyhow!(
-            "expected error for invalid memory policy node, found none"
-        )),
-        TestResult::Skipped(reason) => TestResult::Skipped(reason),
-    }
+        }),
+        &[
+            "Invalid node range end: 9876543210",
+            "invalid memory policy nodes",
+        ],
+    )
 }
 
 pub fn get_linux_memory_policy_tests() -> TestGroup {
